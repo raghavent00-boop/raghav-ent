@@ -1,0 +1,10 @@
+# Never put the business data or passwords on GitHub
+data/
+backend/.env
+# made on each computer
+backend/.venv/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+.pytest_cache/
+*.tsbuildinfo

@@ -1,0 +1,14 @@
+# Render Blueprint: in Render, New → Blueprint, then pick this GitHub repo.
+services:
+  - type: web
+    name: raghav-ent
+    runtime: docker
+    plan: free  # sleeps after 15 idle minutes; Starter ($7/month) stays awake and can send Gmail
+    region: singapore  # next to the Supabase project (Southeast Asia, Singapore)
+    healthCheckPath: /api/auth/status
+    autoDeployTrigger: checksPass  # a push goes live only after GitHub Actions' tests pass
+    envVars:
+      - key: DATABASE_URL  # Supabase → Connect → Session pooler; Render asks for it once
+        sync: false
+      - key: SETUP_CODE  # Render makes it; typed once, to create the owner account
+        generateValue: true

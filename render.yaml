@@ -4,7 +4,7 @@ services:
     name: raghav-ent
     runtime: docker
     plan: free  # sleeps after 15 idle minutes; Starter ($7/month) stays awake and can send Gmail
-    region: singapore  # next to the Supabase project (Southeast Asia, Singapore)
+    region: singapore  # Render's nearest location to the Supabase project (Northeast Asia, Seoul)
     healthCheckPath: /api/auth/status
     autoDeployTrigger: checksPass  # a push goes live only after GitHub Actions' tests pass
     envVars:

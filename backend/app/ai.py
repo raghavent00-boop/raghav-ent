@@ -1,4 +1,5 @@
-"""Phase 5: reading a jail's demand order or a vendor's purchase bill with Groq, so nothing is retyped.
+"""Phase 5: reading a jail's demand order or a vendor's purchase bill with the AI (Groq or Vercel AI Gateway),
+so nothing is retyped.
 The file goes up first as an attachment (/api/attachments); a read only returns a draft to check, it saves nothing.
 Names already confirmed (the jail's way of writing an item, a vendor's name for it) win over the AI's pick."""
 import base64
@@ -23,12 +24,11 @@ from .challans import ws_db
 from .history import item_key
 from .models import WS_CATEGORIES, Company, Item, OrderItemName, Party, Project
 from .money import attachment
-from .orders import DEFAULT_MODEL, default_vendors, setting, written_key
+from .orders import default_vendors, provider, setting, written_key
 from .purchases import mapped_item
 
 router = APIRouter(prefix="/api/ws/{ws}")
 
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 PER_CALL = 3  # Groq takes at most 3 images in one request
 MAX_PAGES = 12
 DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
@@ -68,33 +68,34 @@ def pages(db: Session, name: str) -> list[str]:
         raise HTTPException(400, "Could not open the photo: send it as JPG or PNG") from None
 
 
-# ---- asking Groq ----
+# ---- asking the AI ----
 
 def ask(db: Session, prompt: str, images: list[str] = (), text: str | None = None) -> dict:
-    key = setting(db, "groq_api_key") or os.environ.get("GROQ_API_KEY")
+    name, url, model, env = provider(setting(db, "ai_provider"))
+    key = setting(db, "groq_api_key") or os.environ.get(env)
     if not key:
-        raise HTTPException(400, "Add the Groq API key under Settings → Email & AI")
+        raise HTTPException(400, f"Add the {name} API key under Settings → Email & AI")
     content = [{"type": "text", "text": prompt + (f"\n\nThe document:\n{text}" if text else "")}]
     content += [{"type": "image_url", "image_url": {"url": u}} for u in images]
-    body = {"model": setting(db, "groq_model") or DEFAULT_MODEL, "temperature": 0.1,
+    body = {"model": setting(db, "groq_model") or model, "temperature": 0.1,
             "response_format": {"type": "json_object"}, "messages": [{"role": "user", "content": content}]}
     try:
-        r = httpx.post(GROQ_URL, json=body, headers={"Authorization": f"Bearer {key}"}, timeout=120)
+        r = httpx.post(url, json=body, headers={"Authorization": f"Bearer {key}"}, timeout=120)
     except httpx.HTTPError as e:
-        raise HTTPException(502, f"Could not reach Groq: {e}") from None
+        raise HTTPException(502, f"Could not reach {name}: {e}") from None
     if r.status_code == 401:
-        raise HTTPException(400, "Groq refused the API key: check it under Settings → Email & AI")
+        raise HTTPException(400, f"{name} refused the API key: check it under Settings → Email & AI")
     if r.status_code != 200:
         try:
             msg = r.json()["error"]["message"]
         except (ValueError, KeyError, TypeError):
             msg = r.text[:300]
-        raise HTTPException(502, f"Groq: {msg}")
+        raise HTTPException(502, f"{name}: {msg}")
     reply = re.sub(r"<think>.*?</think>", "", r.json()["choices"][0]["message"]["content"] or "", flags=re.S)
     try:
         return json.loads(reply[reply.index("{"): reply.rindex("}") + 1])
     except ValueError:
-        raise HTTPException(502, "Groq's answer could not be read: try again") from None
+        raise HTTPException(502, f"{name}'s answer could not be read: try again") from None
 
 
 def read_all(db: Session, prompt: str, data: ReadIn) -> list[dict]:

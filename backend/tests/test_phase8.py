@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import inspect, text
 
 from app import auth
-from app.backup import copy_all
+from app.backup import ITEMS, copy_all
 from app.db import SessionLocal, create_tables, make_engine
 from app.main import create_app
 from test_phase1 import api, ok  # noqa: F401  (pytest fixture)
@@ -55,6 +55,29 @@ def test_a_backup_holds_everything_and_restores(api, tmp_path):
         c.headers["Authorization"] = "Bearer " + ok(c.post("/api/auth/login", json={"username": "kunal", "password": "secret1"}))["token"]
         assert [d["number"] for d in ok(c.get("/api/ws/canteen/challans"))] == [dc["number"]]
         assert c.get(f"/api/attachments/{photo}").content == b"%PDF-1.4 test"
+
+
+def test_only_the_items_and_their_prices_go_to_a_live_database(api, tmp_path):
+    jails, item = setup_masters(api)  # BISCUIT, Rs 100
+    vendor = ok(api.post("/api/parties", json={"name": "Balaji Food Traders", "type": "vendor"}))
+    ok(api.post("/api/items", json={"name": "TOOR DAL", "category": "dry", "unit": "KG", "gst_rate": 5, "hsn": "0713",
+                                    "default_vendor_id": vendor["id"], "rate": 150, "rate_from": "2026-04-01"}))
+    ok(api.post(f"/api/items/{item['id']}/rates", json={"effective_from": "2026-10-01", "rate": 110}))
+    ok(add_dc(api, jails, item))
+    live = make_engine(tmp_path / "live")
+    counts = copy_all(SessionLocal.kw["bind"], live, ITEMS)
+    assert {k: n for k, n in counts.items() if n} == {"items": 2, "item_rates": 3}
+    with live.connect() as c:
+        assert c.execute(text("select count(*) from parties")).scalar() == 0
+        assert c.execute(text("select count(*) from canteen.challans")).scalar() == 0
+        toor = c.execute(text("select hsn, gst_rate, unit, default_vendor_id from items where name = 'TOOR DAL'")).one()
+        assert (toor[0], float(toor[1]), toor[2], toor[3]) == ("0713", 5, "KG", None)
+    try:
+        copy_all(SessionLocal.kw["bind"], live, ITEMS)
+        raise AssertionError("copied twice")
+    except ValueError as e:
+        assert "items already has data" in str(e)
+    live.dispose()
 
 
 def test_online_only_the_setup_code_makes_the_owner(tmp_path, monkeypatch):

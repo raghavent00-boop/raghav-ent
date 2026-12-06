@@ -219,11 +219,14 @@ export type PurchaseDocDetail = PurchaseDoc & { lines: DocLineOut[]; vendor_addr
 export type AppSettings = {
   gmail_user: string | null
   gmail_app_password: boolean // secrets only say whether they are set
-  groq_api_key: boolean
+  ai_provider: AiProvider | null // null: Groq
+  groq_api_key: boolean // the picked provider's key and model
   groq_model: string | null
-  groq_key_from_env: boolean
-  default_model: string
+  ai_key_from_env: boolean
+  default_models: Record<AiProvider, string>
 }
+
+export type AiProvider = 'groq' | 'vercel'
 
 export type OrderStatus = 'pending' | 'partial' | 'completed'
 

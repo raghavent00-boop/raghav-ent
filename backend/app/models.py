@@ -381,7 +381,7 @@ class PurchaseDocLine(IdMixin, Base):
 # ---- Phase 5: settings, demand orders and vendor emails ----
 
 class Setting(IdMixin, Base):
-    """One app setting (Gmail account, Groq model and key). A secret's value is never shown or logged."""
+    """One app setting (Gmail account, AI provider, model and key). A secret's value is never shown or logged."""
 
     __tablename__ = "settings"
     key: Mapped[str] = mapped_column(String(50), unique=True)

@@ -18,13 +18,14 @@ ORD = "/api/ws/canteen/demand-orders"
 
 
 class FakeGroq:
-    """Stands in for Groq: hands back the given answers in turn and keeps each request."""
+    """Stands in for the AI: hands back the given answers in turn and keeps each request."""
 
     def __init__(self, *answers):
-        self.answers, self.calls = list(answers), []
+        self.answers, self.calls, self.sent_to = list(answers), [], []
 
     def __call__(self, url, json, headers, timeout):
         self.calls.append(json)
+        self.sent_to.append((url, headers["Authorization"]))
         reply = "<think>reading</think>" + jsonlib.dumps(self.answers.pop(0), ensure_ascii=False)
         return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]}, request=httpx.Request("POST", url))
 
@@ -100,6 +101,33 @@ def test_settings_keep_secrets(api, mail):
     assert "gsk_not_a_real_key" not in logged and "abcdefghijklmnop" not in logged and "orders@example.com" in logged
     ok(api.put("/api/settings", json={"groq_api_key": ""}))
     assert ok(api.get("/api/settings"))["groq_api_key"] is False
+
+
+def test_vercel_ai_gateway(api, monkeypatch):
+    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    ok(api.put("/api/settings", json={"groq_api_key": "gsk_not_a_real_key", "groq_model": "some/model"}))
+    s = ok(api.put("/api/settings", json={"ai_provider": "vercel"}))  # the Groq key must not go to Vercel
+    assert (s["ai_provider"], s["groq_api_key"], s["groq_model"]) == ("vercel", False, None)
+    assert s["default_models"]["vercel"] == "google/gemini-2.5-flash"
+    r = api.post(f"{ORD}/read", json={"text": "toor dal 5 kg"})
+    assert r.status_code == 400 and "Vercel AI Gateway API key" in r.json()["detail"]
+    ok(api.put("/api/settings", json={"groq_api_key": "vck_not_a_real_key"}))
+    fake = groq(monkeypatch, {"order_no": "7", "lines": [{"written": "toor dal", "qty": 5, "item": None, "sure": False}]})
+    assert ok(api.post(f"{ORD}/read", json={"text": "toor dal 5 kg"}))["number"] == "7"
+    assert fake.sent_to == [("https://ai-gateway.vercel.sh/v1/chat/completions", "Bearer vck_not_a_real_key")]
+    assert fake.calls[0]["model"] == "google/gemini-2.5-flash"
+    assert api.put("/api/settings", json={"ai_provider": "openai"}).status_code == 422
+    s = ok(api.put("/api/settings", json={"ai_provider": "groq", "groq_api_key": "gsk_new_key"}))  # a key sent along stays
+    assert (s["ai_provider"], s["groq_api_key"]) == ("groq", True)
+    fake = groq(monkeypatch, {"order_no": "8", "lines": []})
+    ok(api.post(f"{ORD}/read", json={"text": "toor dal 5 kg"}))
+    assert fake.sent_to == [("https://api.groq.com/openai/v1/chat/completions", "Bearer gsk_new_key")]
+    assert fake.calls[0]["model"] == "qwen/qwen3.8-27b"
+    with SessionLocal() as db:  # a name saved by hand that the app doesn't know: Groq, and the page still opens
+        db.execute(text("update settings set value = 'openai' where key = 'ai_provider'"))
+        db.commit()
+    assert ok(api.get("/api/settings"))["ai_provider"] is None
 
 
 def test_order_photo_to_vendor_emails(api, mail, monkeypatch):

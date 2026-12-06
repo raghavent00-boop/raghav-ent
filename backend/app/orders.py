@@ -1,7 +1,7 @@
 """Phase 5: a jail's demand orders, the vendor bringing each item, and each vendor's part of the order
 emailed from the business Gmail (app password) with a PDF. A change after sending shows as unsent, and sending
 again mails a corrected (or cancelled) order to each vendor it touches.
-Settings (Gmail account, Groq key and model) live here too; secret ones are never sent back."""
+Settings (Gmail account, AI provider, key and model) live here too; secret ones are never sent back."""
 import datetime as dt
 import json
 import os
@@ -29,8 +29,15 @@ from .models import (WS_CATEGORIES, Challan, ChallanLine, Company, DemandLine, D
 
 router = APIRouter(prefix="/api")
 
-DEFAULT_MODEL = "qwen/qwen3.8-27b"  # Groq: reads photos, answers in JSON
-SETTINGS = {"gmail_user": False, "gmail_app_password": True, "groq_api_key": True, "groq_model": False}  # key: secret
+# provider: (name, chat completions URL, default model that reads photos and answers in JSON, server env key)
+PROVIDERS = {
+    "groq": ("Groq", "https://api.groq.com/openai/v1/chat/completions", "qwen/qwen3.8-27b", "GROQ_API_KEY"),
+    "vercel": ("Vercel AI Gateway", "https://ai-gateway.vercel.sh/v1/chat/completions", "google/gemini-2.5-flash",
+               "AI_GATEWAY_API_KEY"),
+}
+# groq_api_key / groq_model hold the key and model of whichever provider is picked (named before Vercel came in)
+SETTINGS = {"gmail_user": False, "gmail_app_password": True, "ai_provider": False, "groq_api_key": True,
+            "groq_model": False}  # key: secret
 
 
 # ---- settings ----
@@ -40,11 +47,16 @@ def setting(db: Session, key: str) -> str | None:
     return s.value if s and s.value else None
 
 
+def provider(name: str | None) -> tuple[str, str, str, str]:
+    return PROVIDERS.get(name or "groq", PROVIDERS["groq"])  # nothing or an unknown name saved: Groq
+
+
 class SettingsIn(BaseModel):
     """Only the fields sent change; a secret sent blank is removed."""
 
     gmail_user: str | None = Field(None, max_length=150, pattern=r"^$|^[^@\s]+@[^@\s]+\.[^@\s]+$")
     gmail_app_password: str | None = Field(None, max_length=100)
+    ai_provider: Literal["groq", "vercel"] | None = None
     groq_api_key: str | None = Field(None, max_length=200)
     groq_model: str | None = Field(None, max_length=100)
 
@@ -53,12 +65,19 @@ class SettingsIn(BaseModel):
 def get_settings(_: User = Depends(current_user), db: Session = Depends(get_db)):
     saved = {s.key: s.value for s in db.scalars(select(Setting))}
     out = {k: bool(saved.get(k)) if secret else saved.get(k) for k, secret in SETTINGS.items()}
-    return {**out, "groq_key_from_env": bool(os.environ.get("GROQ_API_KEY")), "default_model": DEFAULT_MODEL}
+    if out["ai_provider"] not in PROVIDERS:
+        out["ai_provider"] = None
+    env = provider(out["ai_provider"])[3]
+    return {**out, "ai_key_from_env": bool(os.environ.get(env)), "default_models": {k: p[2] for k, p in PROVIDERS.items()}}
 
 
 @router.put("/settings")
 def put_settings(data: SettingsIn, user: User = Depends(owner_only), db: Session = Depends(get_db)):
-    for key, value in data.model_dump(exclude_unset=True).items():
+    changes = data.model_dump(exclude_unset=True)
+    if "ai_provider" in changes and provider(changes["ai_provider"]) != provider(setting(db, "ai_provider")):
+        # one key slot: a key saved for one provider must never be sent to another
+        changes = {"groq_api_key": "", "groq_model": "", **changes}
+    for key, value in changes.items():
         value = re.sub(r"\s", "", value or "") if SETTINGS[key] else (value or "").strip()  # app passwords come spaced
         s = db.scalar(select(Setting).where(Setting.key == key)) or Setting(key=key, secret=SETTINGS[key])
         s.value = value or None

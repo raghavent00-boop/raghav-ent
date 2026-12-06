@@ -73,10 +73,11 @@ items and parties, so the layout is the one Vyapar TaxOne uploads to Tally. Phas
 `data/` keeps working.
 
 Demand orders (Phase 5) are per workspace. First, under **Settings → Email & AI**, the owner enters the business
-Gmail address with a Gmail *app password* (Google account → Security → 2-Step Verification → App passwords) and a
-Groq API key (console.groq.com); both are stored in `data/global.db`, never shown again and never written to the
+Gmail address with a Gmail *app password* (Google account → Security → 2-Step Verification → App passwords) and an
+AI key, from Groq (console.groq.com) or Vercel AI Gateway (vercel.com → AI Gateway → API Keys; default model
+google/gemini-2.5-flash); both are stored in `data/global.db`, never shown again and never written to the
 audit log. **Demand Orders → Add Order**: attach the jail's order (photo, PDF or typed text) and press **Read with
-AI**; Groq fills the order no, date, jail and lines, matched to your items, and each line gets its item's default
+AI**; the AI fills the order no, date, jail and lines, matched to your items, and each line gets its item's default
 vendor (else whoever supplied it last). Lines the AI is unsure of are orange until you tick or fix them; your picks
 teach it how the jail writes each item. Save, then **Email** sends each vendor only its own lines with a PDF
 (`<date>_<jail>_<month-year>_<vendor>_<order no>.pdf`). Moving a line to another vendor after sending marks both as
@@ -149,6 +150,14 @@ Render makes a `SETUP_CODE`: the first visit asks for it to create the owner acc
 `.github/workflows/tests.yml` (tests on SQLite and Postgres, website build), and Render deploys it only when that
 passes. The free plan sleeps after 15 idle minutes (the next visit takes about a minute) and blocks Gmail's SMTP,
 so vendor emails need Render's Starter plan.
+
+To give the live site the laptop's item list and dated prices (HSN, GST and units too; nothing else, and each item's
+default vendor left blank), put the Supabase URI in `backend/.env` for a moment, then run the command below and
+delete `.env`. It refuses if the live site already has items.
+
+```powershell
+cd E:\kunal\app\backend; .venv\Scripts\python -m app.backup ..\data supabase items
+```
 
 ## Backup and restore
 

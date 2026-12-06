@@ -6,7 +6,9 @@ One copy serves three uses:
       .venv\\Scripts\\python -m app.backup ..\\data supabase
 - Restoring a backup: unzip it into a folder, then
       .venv\\Scripts\\python -m app.backup <that folder> supabase     (or an empty folder instead of supabase)
-The database copied into must be empty.
+- Only the item list and its dated prices (HSN, GST, units kept; default vendors left blank), add "items":
+      .venv\\Scripts\\python -m app.backup ..\\data supabase items
+The tables copied into must be empty.
 """
 import io
 import sys
@@ -25,10 +27,12 @@ from .models import User
 
 router = APIRouter(prefix="/api")
 BATCH = 500
+ITEMS = ("items", "item_rates")
 
 
-def copy_all(src, dst) -> dict[str, int]:
-    """Every row of every table from engine `src` into engine `dst`, which must hold no data yet."""
+def copy_all(src, dst, only: tuple[str, ...] = ()) -> dict[str, int]:
+    """Every row of every table (or of the `only` tables) from engine `src` into engine `dst`, which must hold
+    none of those rows yet."""
     create_tables(src)  # an older backup or data folder gets this version's tables first, as the app does at start
     create_tables(dst)
     counts = {}
@@ -38,14 +42,19 @@ def copy_all(src, dst) -> dict[str, int]:
         for schema, kind in [(None, "global"), *((ws, "ws") for ws in WORKSPACES)]:
             opts = {"schema_translate_map": {"ws": schema}} if schema else {}
             for t in tables(kind):
+                if only and t.name not in only:
+                    continue
                 where = f"{schema}.{t.name}" if schema else t.name
                 if d.execute(select(func.count()).select_from(t), execution_options=opts).scalar():
                     raise ValueError(f"{where} already has data: copy only into an empty database")
                 counts[where] = 0
                 for rows in s.execute(select(t), execution_options=opts).mappings().partitions(BATCH):
-                    d.execute(insert(t), [dict(r) for r in rows], execution_options=opts)
+                    rows = [dict(r) for r in rows]
+                    if only and t.name == "items":  # the vendors stay behind
+                        rows = [{**r, "default_vendor_id": None} for r in rows]
+                    d.execute(insert(t), rows, execution_options=opts)
                     counts[where] += len(rows)
-        if dst.dialect.name == "postgresql":  # audit_log ids came along: move its counter past them
+        if dst.dialect.name == "postgresql" and not only:  # audit_log ids came along: move its counter past them
             d.execute(text("SELECT setval(pg_get_serial_sequence('audit_log', 'id'), COALESCE(MAX(id), 0) + 1, false)"
                            " FROM audit_log"))
     return counts
@@ -83,10 +92,10 @@ def engine_for(where: str, source: bool):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4) or sys.argv[3:] not in ([], ["items"]):
         sys.exit(__doc__)
     try:
-        counts = copy_all(engine_for(sys.argv[1], True), engine_for(sys.argv[2], False))
+        counts = copy_all(engine_for(sys.argv[1], True), engine_for(sys.argv[2], False), ITEMS if sys.argv[3:] else ())
     except ValueError as e:
         sys.exit(str(e))
     for where, n in counts.items():

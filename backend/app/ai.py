@@ -8,7 +8,6 @@ import io
 import json
 import os
 import re
-from collections import Counter
 from decimal import Decimal
 from typing import Literal
 
@@ -172,8 +171,9 @@ def read_order(data: ReadIn, ws: Ws, db: Session = Depends(ws_db)):
     jails = [p for p in db.scalars(select(Project).where(Project.active)) if ws in p.workspaces.split(",")]
     prompt = ORDER_PROMPT.format(items=numbered(items), jails=", ".join(f"{p.code} = {p.name}" for p in jails))
     replies = read_all(db, prompt, data)
-    learnt = dict(db.execute(select(OrderItemName.written, OrderItemName.item_id)).all())
     by_id = {i.id: i for i in db.scalars(select(Item))}
+    learnt = {w: i for w, i in db.execute(select(OrderItemName.written, OrderItemName.item_id))
+              if i in by_id and by_id[i].category in WS_CATEGORIES[ws]}  # learnt here, not for another workspace
     lines = []
     for r in replies:
         for l in r.get("lines") or []:
@@ -192,13 +192,15 @@ def read_order(data: ReadIn, ws: Ws, db: Session = Depends(ws_db)):
     vendors = default_vendors(db, {l["item_id"] for l in lines if l["item_id"]})
     for l in lines:
         l["vendor_id"] = vendors.get(l["item_id"])
+        cat = by_id[l["item_id"]].category if l["item_id"] in by_id else None
+        l["category"] = cat if cat in WS_CATEGORIES[ws] else None  # blank: the form's default
     code = str(first(replies, "jail") or "").upper()
     jail = next((p for p in jails if p.code == code), jails[0] if len(jails) == 1 else None)
-    cats = Counter(by_id[l["item_id"]].category for l in lines if l["item_id"] in by_id)
+    kinds = {l["category"] for l in lines if l["category"]}
     order_no = text(str(first(replies, "order_no") or "").translate(DIGITS), 50)  # DCs carry it typed in 0-9
     return {"number": order_no, "order_date": day(first(replies, "order_date")),
             "project_id": jail and jail.id, "attachment": data.attachment, "lines": lines,
-            "category": cats.most_common(1)[0][0] if cats else WS_CATEGORIES[ws][0]}
+            "category": kinds.pop() if len(kinds) == 1 else "mixed" if kinds else WS_CATEGORIES[ws][0]}
 
 
 # ---- a vendor's purchase bill ----
@@ -236,8 +238,11 @@ def read_bill(data: ReadIn, ws: Ws, db: Session = Depends(ws_db)):
                 continue
             vendor_item, qty, rate = text(l.get("name"), 200), number(l.get("qty")), number(l.get("rate"))
             m = vendor and mapped_item(db, vendor.id, vendor_item)
-            item = db.get(Item, m.item_id) if m else pick(l.get("item"), items)
-            sure = bool(m) or (l.get("sure") is True and item is not None)
+            known = m and db.get(Item, m.item_id)
+            if known and known.category not in WS_CATEGORIES[ws]:
+                known = None  # learnt for another workspace's item: let the AI pick from this one's
+            item = known or pick(l.get("item"), items)
+            sure = bool(known) or (l.get("sure") is True and item is not None)
             lines.append({"vendor_item": vendor_item, "item_id": item and item.id, "qty": qty or 0, "rate": rate or 0,
                           "gst_rate": number(l.get("gst_rate")), "sure": sure and qty is not None and rate is not None})
     return {"party_id": vendor and vendor.id, "vendor": name, "gstin": gstin or None, "company_id": company and company.id,

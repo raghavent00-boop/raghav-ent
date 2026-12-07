@@ -15,8 +15,8 @@ from sqlalchemy.orm import Session, selectinload
 from .challans import Month, by_name, line_value, month_range, names, ws_db
 from .excel import xlsx_response
 from .history import item_key
-from .masters import Clean, IfMatch, RecordId, check_version, commit, load, row, snapshot, version
-from .models import Company, Entry, Item, Party, PurchaseBill, PurchaseDoc, PurchaseDocLine, PurchaseLine, VendorItemName
+from .masters import Clean, IfMatch, RecordId, check_version, commit, load, row, snapshot, version, ws_item, ws_items
+from .models import Company, Entry, Item, Party, Project, PurchaseBill, PurchaseDoc, PurchaseDocLine, PurchaseLine, VendorItemName
 
 router = APIRouter(prefix="/api/ws/{ws}")
 
@@ -31,9 +31,10 @@ class PLineIn(Clean):
 
 class BillIn(Clean):
     party_id: str
-    bill_no: str = Field(min_length=1, max_length=50)
+    bill_no: str | None = Field(None, max_length=50)  # Gat 2 only: blank takes the next number
     date: dt.date
     company_id: str | None = None  # blank: Raghav Enterprises
+    project_id: str | None = None  # purchased for: the jail
     round_off: Decimal = Decimal(0)
     remark: str | None = None
     attachment: str | None = Field(None, max_length=100)
@@ -63,12 +64,12 @@ def returned_on(db: Session, bill_ids) -> dict[str, Decimal]:
 def summary(b: PurchaseBill, lk: dict, paid: dict, returned: dict) -> dict:
     total = bill_total(b)
     return {**row(b), "vendor": lk["vendors"].get(b.party_id), "company": lk["companies"].get(b.company_id),
-            "line_count": len(b.lines), "unmatched": sum(l.item_id is None for l in b.lines),
+            "jail": lk["jails"].get(b.project_id), "line_count": len(b.lines), "unmatched": sum(l.item_id is None for l in b.lines),
             "total": total, "paid": paid[b.id], "returned": returned[b.id], "balance": total - paid[b.id] - returned[b.id]}
 
 
 def lookups(db: Session) -> dict:
-    return {"vendors": names(db, Party), "companies": names(db, Company)}
+    return {"vendors": names(db, Party), "companies": names(db, Company), "jails": names(db, Project, "code")}
 
 
 def detail(db: Session, b: PurchaseBill) -> dict:
@@ -99,36 +100,53 @@ def learn(db: Session, vendor_id: str, name: str, item: Item):
         db.add(VendorItemName(vendor_id=vendor_id, vendor_name=name, item_id=item.id))
 
 
+AUTO_NUMBERED = ("gat2",)  # Gat 2 numbers its purchase bills itself; elsewhere it is the vendor's bill number
+
+
+def next_bill_no(db: Session) -> str:
+    return str(max((int(n) for n in db.scalars(select(PurchaseBill.bill_no)) if n.isdecimal()), default=0) + 1)
+
+
 def save_bill(db: Session, b: PurchaseBill | None, data: BillIn) -> dict:
     vendor = load(db, Party, data.party_id, "vendor")
     if vendor.type != "vendor":
         raise HTTPException(400, "Pick a vendor")
     company = load(db, Company, data.company_id, "company") if data.company_id else \
         by_name(db, Company, "Raghav Enterprises", "company")
-    if db.scalar(select(PurchaseBill.id).where(PurchaseBill.party_id == vendor.id, PurchaseBill.bill_no == data.bill_no,
-                                               PurchaseBill.id != (b and b.id))):
-        raise HTTPException(409, f"{vendor.name} bill {data.bill_no} is already entered")
-    items = {i.id: i for i in db.scalars(select(Item))}
+    if data.project_id:
+        load(db, Project, data.project_id, "jail")
+    bill_no = data.bill_no
+    if not bill_no:
+        if db.info["workspace"] not in AUTO_NUMBERED:
+            raise HTTPException(400, "Enter the vendor's bill number")
+        bill_no = (b and b.bill_no) or next_bill_no(db)
+    dup = select(PurchaseBill.id).where(PurchaseBill.bill_no == bill_no, PurchaseBill.id != (b and b.id))
+    if db.scalar(dup.where(PurchaseBill.party_id == vendor.id)):
+        raise HTTPException(409, f"{vendor.name} bill {bill_no} is already entered")
+    # Gat 2's own numbers are one sequence across vendors; a bill keeping its old number is let through,
+    # since bills entered before auto-numbering carry vendor numbers that may clash.
+    # shortcut: two blank saves at the same instant can still get the same number; add a unique index if that bites.
+    if db.info["workspace"] in AUTO_NUMBERED and bill_no != (b and b.bill_no) and db.scalar(dup):
+        raise HTTPException(409, f"Bill {bill_no} is already entered, use the next number {next_bill_no(db)}")
+    items = ws_items(db)
     by_key = {item_key(i.name): i.id for i in items.values()}
     lines = []
     for n, l in enumerate(data.lines, 1):
         item_id = l.item_id
         if item_id:
-            if item_id not in items:
-                raise HTTPException(400, f"Line {n}: pick an item from the list")
-            learn(db, vendor.id, l.vendor_item, items[item_id])
+            learn(db, vendor.id, l.vendor_item, ws_item(db, items, item_id, n))
         else:
             m = mapped_item(db, vendor.id, l.vendor_item)
-            item_id = m.item_id if m else by_key.get(item_key(l.vendor_item))
+            item_id = m.item_id if m and m.item_id in items else by_key.get(item_key(l.vendor_item))
         gst = l.gst_rate if l.gst_rate is not None else items[item_id].gst_rate if item_id else Decimal(0)
         lines.append(PurchaseLine(position=n, vendor_item=l.vendor_item, item_id=item_id, qty=l.qty, rate=l.rate,
                                   gst_rate=gst))
     b = b or PurchaseBill()
     for old in b.lines:
         db.delete(old)  # explicit, so each removed line is in the audit log
-    for k in ("bill_no", "date", "round_off", "remark", "attachment"):
+    for k in ("date", "project_id", "round_off", "remark", "attachment"):
         setattr(b, k, getattr(data, k))
-    b.party_id, b.company_id, b.lines = vendor.id, company.id, lines
+    b.bill_no, b.party_id, b.company_id, b.lines = bill_no, vendor.id, company.id, lines
     db.add(b)
     commit(db, "bill")
     return detail(db, b)
@@ -155,6 +173,14 @@ def list_bills(month: str | None = Month, party_id: str | None = None, db: Sessi
     ids = [b.id for b in bills]
     lk, paid, returned = lookups(db), paid_on(db, ids), returned_on(db, ids)
     return [summary(b, lk, paid, returned) for b in bills]
+
+
+@router.get("/purchase-bill-defaults")
+def bill_defaults(db: Session = Depends(ws_db)):
+    """For a new bill: Gat 2's next number, and the jail of the last bill that named one."""
+    last = db.scalar(select(PurchaseBill.project_id).where(PurchaseBill.project_id.is_not(None))
+                     .order_by(PurchaseBill.created_at.desc()).limit(1))
+    return {"bill_no": next_bill_no(db) if db.info["workspace"] in AUTO_NUMBERED else None, "project_id": last}
 
 
 @router.get("/purchase-bills/{id}")
@@ -196,13 +222,13 @@ def export_bills(month: str | None = Month, party_id: str | None = None, db: Ses
         for l in b.lines:
             taxable, gst = line_value(l.qty, l.rate, l.gst_rate)
             rows.append([b.date, lk["vendors"].get(b.party_id), b.bill_no, lk["companies"].get(b.company_id),
-                         l.vendor_item, items.get(l.item_id, "NOT MATCHED"), l.qty, l.rate, taxable, l.gst_rate, gst,
+                         lk["jails"].get(b.project_id), l.vendor_item, items.get(l.item_id, "NOT MATCHED"), l.qty, l.rate, taxable, l.gst_rate, gst,
                          taxable + gst])
         if b.round_off:
-            rows.append([b.date, lk["vendors"].get(b.party_id), b.bill_no, None, "Round off", None, None, None, None,
+            rows.append([b.date, lk["vendors"].get(b.party_id), b.bill_no, None, None, "Round off", None, None, None, None,
                          None, None, b.round_off])
     return xlsx_response(f"Purchase bills {month or 'all'}.xlsx",
-                         ["Date", "Vendor", "Bill no", "Billed to", "Vendor's item name", "Item", "Qty", "Rate",
+                         ["Date", "Vendor", "Bill no", "Billed to", "Purchased for", "Vendor's item name", "Item", "Qty", "Rate",
                           "Taxable", "GST %", "GST", "Total"], rows)
 
 
@@ -225,6 +251,7 @@ class DocIn(Clean):
     date: dt.date
     company_id: str | None = None  # blank: Raghav Enterprises
     bill_id: str | None = None  # a return: the bill it is against
+    supply_to: str | None = Field(None, max_length=150)  # an order: where the vendor delivers
     remark: str | None = None
     lines: list[DocLineIn] = Field(min_length=1)
 
@@ -269,17 +296,16 @@ def save_doc(db: Session, kind: str, d: PurchaseDoc, data: DocIn) -> dict:
     number = data.number or d.number or str(max((int(n) for n in taken if n.isdigit()), default=0) + 1)
     if number.lower() in {n.lower() for n in taken}:
         raise HTTPException(409, f"{DOC_NAME[kind].capitalize()} {number} already exists")
-    items = {i.id: i for i in db.scalars(select(Item))}
+    items = ws_items(db)
     lines = []
     for n, l in enumerate(data.lines, 1):
-        if l.item_id not in items:
-            raise HTTPException(400, f"Line {n}: pick an item from the list")
-        gst = items[l.item_id].gst_rate if l.gst_rate is None else l.gst_rate
+        gst = ws_item(db, items, l.item_id, n).gst_rate if l.gst_rate is None else l.gst_rate
         lines.append(PurchaseDocLine(position=n, item_id=l.item_id, qty=l.qty, rate=l.rate, gst_rate=gst))
     for old in d.lines:
         db.delete(old)
     d.kind, d.number, d.date, d.party_id, d.company_id = kind, number, data.date, vendor.id, company.id
     d.bill_id, d.remark, d.lines = data.bill_id, data.remark, lines
+    d.supply_to = data.supply_to if kind == "order" else None
     db.add(d)
     commit(db, DOC_NAME[kind])
     return doc_detail(db, d)

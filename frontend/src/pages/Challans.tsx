@@ -1,12 +1,12 @@
 import { useState, type FormEvent } from 'react'
 import { useOutletContext } from 'react-router-dom'
-import { FileSpreadsheet, Plus, Printer, Trash2, Upload } from 'lucide-react'
+import { FileArchive, FileSpreadsheet, Mail, Plus, Printer, Share2, Trash2, Upload } from 'lucide-react'
 import { api, download } from '../api'
 import type { Ctx } from '../nav'
 import type { Challan, Project } from '../types'
 import { Modal, dmy, monthName, rupees, useApi } from '../ui'
 import ChallanForm from './ChallanForm'
-import ChallanPrint from './ChallanPrint'
+import ChallanPrint, { savedColumns } from './ChallanPrint'
 
 /** What a challan can be in each workspace. */
 export const WS_CATEGORIES: Record<string, [string, string][]> = {
@@ -50,11 +50,39 @@ export default function Challans() {
   const [printing, setPrinting] = useState<string | null>(null)
   const [importing, setImporting] = useState(false)
   const [error, setError] = useState('')
+  const [ticked, setTicked] = useState<string[]>([])
+  const [sharing, setSharing] = useState<File[] | null>(null) // PDFs made, waiting for a tap to share
+  const [emailing, setEmailing] = useState(false)
+  const [busy, setBusy] = useState(false)
   const rows = list.data ?? []
+  const picked = rows.filter((c) => ticked.includes(c.id)).map((c) => c.id) // only what the filters show
+  const allTicked = rows.length > 0 && picked.length === rows.length
+  const tick = (id: string) => setTicked((t) => (t.includes(id) ? t.filter((x) => x !== id) : [...t, id]))
   const total = (k: 'delivered_value' | 'final_value' | 'cc_value') => rows.reduce((a, c) => a + c[k], 0)
   const cats = WS_CATEGORIES[ws] ?? []
 
   const refresh = () => Promise.all([list.reload(), f.reloadMonths()])
+  // the ticked DCs' printed challans as PDFs, with the columns picked on the print view
+  const pdfs = { method: 'POST', body: JSON.stringify({ ids: picked, columns: savedColumns() }) }
+  const run = async (job: () => Promise<unknown>) => {
+    setBusy(true)
+    setError('')
+    await job().catch((e) => setError(e.message))
+    setBusy(false)
+  }
+  const zip = () => run(() => download(`/ws/${ws}/challans/pdfs`, 'Challans.zip', pdfs))
+  const shareFiles = (files: File[]) => navigator.share({ files, title: 'Delivery challans' }).then(() => setSharing(null), (e) => {
+    if (e.name === 'NotAllowedError') setSharing(files) // making the PDFs took too long after the tap: one more tap shares them
+    else if (e.name !== 'AbortError') setError(e.message)
+  })
+  const share = () => {
+    if (!navigator.canShare?.({ files: [new File([''], 'x.pdf', { type: 'application/pdf' })] })) return zip()
+    return run(async () => {
+      const got = await api<{ name: string; pdf: string }[]>(`/ws/${ws}/challans/pdf-files`, pdfs)
+      await shareFiles(got.map((f) => new File([Uint8Array.from(atob(f.pdf), (ch) => ch.charCodeAt(0))], f.name,
+        { type: 'application/pdf' })))
+    })
+  }
   const remove = async (c: Challan) => {
     if (!confirm(`Delete DC ${c.number} of ${dmy(c.date)}? Its CC goes too.`)) return
     await api(`/ws/${ws}/challans/${c.id}`, { method: 'DELETE' }).catch((e) => setError(e.message))
@@ -85,6 +113,18 @@ export default function Challans() {
         )}
       </div>
       {(error || list.error) && <p className="error" role="alert">{error || list.error}</p>}
+      {picked.length > 0 && (
+        <div className="form-row bulk-bar">
+          <b>{picked.length} ticked</b>
+          <button className="btn" disabled={busy} onClick={zip}><FileArchive size={15} /> Download PDFs</button>
+          <button className="btn" disabled={busy} onClick={share}><Share2 size={15} /> Share</button>
+          <button className="btn" disabled={busy} onClick={() => setEmailing(true)}><Mail size={15} /> Email</button>
+          {sharing && <button className="pill blue" onClick={() => shareFiles(sharing)}><Share2 size={15} /> Share {sharing.length} PDFs now</button>}
+          {busy && <span className="muted">Making the PDFs…</span>}
+          <span className="spacer" />
+          <button className="link-btn" onClick={() => { setTicked([]); setSharing(null) }}>Clear</button>
+        </div>
+      )}
 
       <div className="grid-4">
         <div className="card"><div className="card-label">Challans</div><div className="tile-value">{rows.length}</div></div>
@@ -97,6 +137,8 @@ export default function Challans() {
         <table className="table hover">
           <thead>
             <tr>
+              <th><input type="checkbox" aria-label="Tick all" checked={allTicked}
+                onChange={() => setTicked(allTicked ? [] : rows.map((c) => c.id))} /></th>
               <th>Date</th><th>DC no</th><th>Jail</th><th>Type</th><th>Order no</th><th className="right">Items</th>
               <th className="right">Delivered</th><th className="right">Final</th><th className="right">CC</th><th />
             </tr>
@@ -104,6 +146,9 @@ export default function Challans() {
           <tbody>
             {rows.map((c) => (
               <tr key={c.id} onClick={() => setEditing(c.id)}>
+                <td onClick={(e) => e.stopPropagation()}>
+                  <input type="checkbox" aria-label={`Tick DC ${c.number}`} checked={ticked.includes(c.id)} onChange={() => tick(c.id)} />
+                </td>
                 <td>{dmy(c.date)}</td><td>{c.number}</td><td>{c.jail}</td><td className="cap">{c.category}</td>
                 <td>{c.order_no ?? ''}</td><td className="right">{c.line_count}</td>
                 <td className="right">{rupees(c.delivered_value)}</td><td className="right">{rupees(c.final_value)}</td>
@@ -115,7 +160,7 @@ export default function Challans() {
               </tr>
             ))}
             {list.data && !rows.length && (
-              <tr><td colSpan={10} className="muted">No challans here yet. Add one, or load an old month's workbook.</td></tr>
+              <tr><td colSpan={11} className="muted">No challans here yet. Add one, or load an old month's workbook.</td></tr>
             )}
           </tbody>
         </table>
@@ -127,7 +172,59 @@ export default function Challans() {
       )}
       {printing && <ChallanPrint ws={ws} id={printing} onClose={() => setPrinting(null)} />}
       {importing && <LoadWorkbook onClose={() => setImporting(false)} onDone={refresh} />}
+      {emailing && <EmailChallans ws={ws} ids={picked} onClose={() => setEmailing(false)} />}
     </div>
+  )
+}
+
+const EMAIL_KEY = 'dc-email-to'
+
+/** Emails the ticked DCs' challans from the business Gmail, each one its own PDF. */
+function EmailChallans({ ws, ids, onClose }: { ws: string; ids: string[]; onClose: () => void }) {
+  const [to, setTo] = useState(localStorage.getItem(EMAIL_KEY) ?? '')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [sent, setSent] = useState<string[] | null>(null)
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const r = await api<{ files: string[] }>(`/ws/${ws}/challans/email`, {
+        method: 'POST', body: JSON.stringify({ ids, to, columns: savedColumns() }),
+      })
+      localStorage.setItem(EMAIL_KEY, to)
+      setSent(r.files)
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal title={`Email ${ids.length} DC${ids.length === 1 ? '' : 's'}`} onClose={onClose}>
+      {sent ? (
+        <>
+          <p>Sent to {to}, {sent.length} PDF{sent.length === 1 ? '' : 's'}:</p>
+          <p className="muted">{sent.join(', ')}</p>
+          <div className="modal-foot"><button className="pill blue" onClick={onClose}>Done</button></div>
+        </>
+      ) : (
+        <form onSubmit={submit}>
+          <label className="dc-remark"><span>Send to</span>
+            <input type="email" required autoFocus value={to} onChange={(e) => setTo(e.target.value)} />
+          </label>
+          <p className="muted">From the business Gmail (Settings → Email &amp; AI); each printed challan goes as its own PDF.</p>
+          {error && <p className="error" role="alert">{error}</p>}
+          <div className="modal-foot">
+            <button type="button" className="btn" onClick={onClose}>Cancel</button>
+            <button className="pill blue" disabled={busy}>{busy ? 'Sending…' : 'Send'}</button>
+          </div>
+        </form>
+      )}
+    </Modal>
   )
 }
 
@@ -153,6 +250,7 @@ export function LoadWorkbook({ onClose, onDone }: { onClose: () => void; onDone:
       const body = new FormData()
       body.append('file', file)
       setResult(await api<LoadResult>('/import/challan-workbook', { method: 'POST', body }))
+      dispatchEvent(new Event('item-rates')) // it can change tender rates: the sidebar's count
       onDone()
     } catch (err) {
       setError((err as Error).message)

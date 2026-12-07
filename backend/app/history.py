@@ -17,7 +17,7 @@ from .auth import current_user
 from .challans import by_name
 from .db import WORKSPACES, SessionLocal, new_id, now, workspace_session
 from .excel import clean_name
-from .masters import rate_on, set_rate
+from .masters import rate_on, set_rate, ws_items, ws_name
 from .models import CCSettlement, Challan, ChallanLine, Company, Entry, Fund, Item, Party, Project, User
 
 router = APIRouter(prefix="/api")
@@ -155,7 +155,8 @@ def import_workbook(content: bytes, file_name: str, user_id: str | None) -> dict
 
 def load_workspace(db, ws: str, sheets: dict, file_name: str, out: dict):
     jails = {p.code.upper(): p for p in db.scalars(select(Project))}
-    items = {item_key(i.name): i for i in db.scalars(select(Item))}
+    items = {item_key(i.name): i for i in ws_items(db).values()}
+    others = {item_key(i.name): i for i in db.scalars(select(Item))}  # names are unique across workspaces
     company = by_name(db, Company, "Raghav Enterprises", "company")
     billing = by_name(db, Party, "NCCF", "billing party")
     found = []  # (date, sheet order, group, jail, category)
@@ -183,6 +184,11 @@ def load_workspace(db, ws: str, sheets: dict, file_name: str, out: dict):
         lines = []
         for ln in g["lines"]:
             item = items.get(item_key(ln["name"]))
+            if not item and item_key(ln["name"]) in others:
+                other = others[item_key(ln["name"])]
+                report["notes"].append(f"row {ln['row']} {ln['name']}: not loaded, {other.name} is a "
+                                       f"{ws_name(other.category)} item; add this one under another name")
+                continue
             if not item:
                 item = items[item_key(ln["name"])] = Item(
                     name=clean_name(ln["name"]), category=category, gst_rate=0,

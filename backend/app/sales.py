@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from .challans import Month, by_name, final_qty, line_value, money, month_range, names, ws_db
 from .excel import xlsx_response
-from .masters import Clean, commit, load, row
+from .masters import Clean, commit, load, row, ws_item, ws_items
 from .models import (Challan, Company, Entry, Fund, Item, Party, PaymentIn, PaymentInLine, Project, PurchaseBill,
                      PurchaseDoc, SaleChallan, SaleInvoice, SaleLine)
 
@@ -180,12 +180,11 @@ def save_invoice(db: Session, inv: SaleInvoice, data: InvoiceIn) -> dict:
     if taken:
         raise HTTPException(409, f"DC {taken[0]} is already on invoice {taken[1]}")
 
-    items = {i.id: i for i in db.scalars(select(Item))}
+    items = ws_items(db)
     lines = []
     for n, l in enumerate(data.lines, 1):
-        if l.item_id not in items:
-            raise HTTPException(400, f"Line {n}: pick an item from the list")
-        gst = items[l.item_id].gst_rate if l.gst_rate is None else l.gst_rate
+        item = ws_item(db, items, l.item_id, n)
+        gst = item.gst_rate if l.gst_rate is None else l.gst_rate
         lines.append(SaleLine(position=n, item_id=l.item_id, qty=l.qty, rate=l.rate, gst_rate=gst))
 
     old_links = {s.challan_id: s for s in inv.challans}  # loaded before the deletes below: it autoflushes

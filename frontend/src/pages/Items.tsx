@@ -1,8 +1,11 @@
 import { useState, type FormEvent } from 'react'
+import { useParams } from 'react-router-dom'
 import { FileSpreadsheet, Pencil, Plus, Trash2, Upload } from 'lucide-react'
 import { api, download } from '../api'
+import { useAuth } from '../auth'
 import { CATEGORIES, type Item, type Party, type Rate } from '../types'
-import { EditForm, Modal, Split, dmy, rupees, today, useApi, type Field } from '../ui'
+import { EditForm, Modal, Split, dmy, rupees, today, useApi, useWsItems, type Field } from '../ui'
+import { WS_CATEGORIES } from './Challans'
 
 const catLabel = Object.fromEntries(CATEGORIES)
 
@@ -12,9 +15,9 @@ const fyStart = () => {
   return `${d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1}-04-01`
 }
 
-const fields = (vendors: Party[]): Field[] => [
+const fields = (vendors: Party[], cats: [string, string][]): Field[] => [
   { key: 'name', label: 'Item name', required: true, wide: true },
-  { key: 'category', label: 'Category', type: 'select', options: CATEGORIES },
+  { key: 'category', label: 'Category', type: 'select', options: cats },
   { key: 'unit', label: 'Unit', required: true, suggestions: ['NOS', 'KG', 'LTR', 'PC', 'PKT', 'BOX', 'DOZ'] },
   { key: 'hsn', label: 'HSN code', placeholder: '4 to 8 digits', pattern: '[0-9]{4,8}', title: 'HSN is 4 to 8 digits' },
   { key: 'gst_rate', label: 'GST', type: 'select', options: ['0', '5', '12', '18', '28', '40'].map((g) => [g, `${g}%`]) },
@@ -30,26 +33,36 @@ const fields = (vendors: Party[]): Field[] => [
 ]
 
 export default function Items() {
-  const items = useApi<Item[]>('/items')
+  const ws = useParams().ws!
+  const cats = WS_CATEGORIES[ws]
+  const owner = useAuth().user?.role === 'owner'
+  const items = useWsItems()
   const parties = useApi<Party[]>('/parties')
   const vendors = (parties.data ?? []).filter((p) => p.type === 'vendor')
   const [q, setQ] = useState('')
   const [cat, setCat] = useState('')
+  const [changed, setChanged] = useState(false) // only items whose rate changed
   const [selId, setSelId] = useState<string | null>(null)
   const [editing, setEditing] = useState<Item | 'new' | null>(null)
   const [importing, setImporting] = useState(false)
   const [error, setError] = useState('')
   const [saves, setSaves] = useState(0) // remounts the detail so its rate history reloads
 
-  const list = (items.data ?? []).filter((i) => (!cat || i.category === cat) && i.name.includes(q.trim().toUpperCase()))
+  const list = (items.data ?? []).filter((i) => (!cat || i.category === cat) && (!changed || i.rate_changed_at)
+    && i.name.includes(q.trim().toUpperCase()))
+  const flagged = (items.data ?? []).filter((i) => i.rate_changed_at).length
   const sel = list.find((i) => i.id === selId) ?? list[0]
+  const reload = async () => {
+    await items.reload()
+    dispatchEvent(new Event('item-rates')) // the sidebar's count of changed rates
+  }
 
   const save = async (v: Record<string, unknown>) => {
     const saved = await api<Item>(editing === 'new' ? '/items' : `/items/${(editing as Item).id}`, {
       method: editing === 'new' ? 'POST' : 'PUT',
       body: JSON.stringify(v),
     })
-    await items.reload()
+    await reload()
     setSelId(saved.id)
     setSaves((n) => n + 1)
   }
@@ -57,7 +70,15 @@ export default function Items() {
     if (!confirm(`Delete ${i.name} and its rate history?`)) return
     try {
       await api(`/items/${i.id}`, { method: 'DELETE' })
-      await items.reload()
+      await reload()
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  const markChecked = async (i: Item) => {
+    try {
+      await api(`/items/${i.id}/rate-checked`, { method: 'POST' })
+      await reload()
     } catch (e) {
       setError((e as Error).message)
     }
@@ -69,7 +90,7 @@ export default function Items() {
         <h1>Items <span className="muted">{items.data?.length ?? ''}</span></h1>
         <div className="actions">
           <button className="btn" onClick={() => setImporting(true)}><Upload size={15} /> Import rate sheet</button>
-          <button className="btn" onClick={() => download('/items-export', 'Items.xlsx').catch((e) => setError(e.message))}>
+          <button className="btn" onClick={() => download(`/items-export?ws=${ws}`, 'Items.xlsx').catch((e) => setError(e.message))}>
             <FileSpreadsheet size={15} /> Excel
           </button>
           <button className="pill red" onClick={() => setEditing('new')}><Plus size={15} /> Add Item</button>
@@ -82,16 +103,17 @@ export default function Items() {
           <>
             <input className="list-search" placeholder="Search items" value={q} onChange={(e) => setQ(e.target.value)} />
             <div className="chips">
-              {[['', 'All'], ...CATEGORIES].map(([v, l]) => (
+              {[['', 'All'], ...cats].map(([v, l]) => (
                 <button key={v} className={`chip${cat === v ? ' on' : ''}`} onClick={() => setCat(v)}>{l}</button>
               ))}
+              <button className={`chip${changed ? ' on' : ''}`} onClick={() => setChanged(!changed)}>Rate changed ({flagged})</button>
             </div>
             <div className="list-head"><span>ITEM</span><span>RATE</span></div>
             <div className="list-rows">
               {list.map((i) => (
                 <button key={i.id} className={`list-row${i.id === sel?.id ? ' on' : ''}${i.active ? '' : ' off'}`}
                   onClick={() => setSelId(i.id)}>
-                  <span>{i.name}</span>
+                  <span>{i.name}{i.rate_changed_at && <small className="tag red">Rate changed</small>}</span>
                   <span>{rupees(i.rate)}</span>
                 </button>
               ))}
@@ -100,7 +122,7 @@ export default function Items() {
           </>
         }
         detail={sel ? <ItemDetail key={`${sel.id}-${saves}`} item={sel} onEdit={() => setEditing(sel)}
-          onDelete={() => remove(sel)} onRatesChanged={items.reload} /> : (
+          onDelete={() => remove(sel)} onRatesChanged={reload} onChecked={owner ? () => markChecked(sel) : undefined} /> : (
           <div className="card empty"><h3>No items yet</h3><p className="muted">Import the NCCF rate sheet or add an item.</p></div>
         )}
       />
@@ -108,21 +130,22 @@ export default function Items() {
       {editing && (
         <EditForm
           title={editing === 'new' ? 'Add Item' : 'Edit Item'}
-          fields={fields(vendors)}
+          fields={fields(vendors, cats)}
           initial={editing === 'new'
-            ? { category: 'dry', unit: 'NOS', gst_rate: '0', rate_from: today(), active: true, default_vendor_id: '' }
+            ? { category: cats[0][0], unit: 'NOS', gst_rate: '0', rate_from: today(), active: true, default_vendor_id: '' }
             : { ...editing, gst_rate: String(editing.gst_rate), rate_from: today(), default_vendor_id: editing.default_vendor_id ?? '' }}
           onSave={save}
           onClose={() => setEditing(null)}
         />
       )}
-      {importing && <ImportRateSheet onClose={() => setImporting(false)} onDone={items.reload} />}
+      {importing && <ImportRateSheet onClose={() => setImporting(false)} onDone={reload} />}
     </div>
   )
 }
 
-function ItemDetail({ item, onEdit, onDelete, onRatesChanged }: {
+function ItemDetail({ item, onEdit, onDelete, onRatesChanged, onChecked }: {
   item: Item; onEdit: () => void; onDelete: () => void; onRatesChanged: () => void
+  onChecked?: () => void // only the owner marks a changed rate checked
 }) {
   const rates = useApi<Rate[]>(`/items/${item.id}/rates`)
   const [add, setAdd] = useState({ effective_from: today(), rate: '', mrp: '' })
@@ -159,6 +182,12 @@ function ItemDetail({ item, onEdit, onDelete, onRatesChanged }: {
             <button className="icon-btn" title="Delete" aria-label="Delete item" onClick={onDelete}><Trash2 size={16} /></button>
           </div>
         </div>
+        {item.rate_changed_at && (
+          <p>
+            <span className="tag red">Rate changed</span> {rupees(item.rate_was)} → {rupees(item.rate_new)} from {dmy(item.rate_changed_from!)}
+            {onChecked && <> · <button className="link-btn" onClick={onChecked}>Mark checked</button></>}
+          </p>
+        )}
         <dl className="facts">
           <div><dt>Rate</dt><dd>{rupees(item.rate)}{item.rate_from && <small> from {dmy(item.rate_from)}</small>}</dd></div>
           <div><dt>MRP</dt><dd>{rupees(item.mrp)}</dd></div>
@@ -223,6 +252,7 @@ export function ImportRateSheet({ onClose, onDone }: { onClose: () => void; onDo
     setError('')
     try {
       setResult(await api<ImportResult>('/items/import-rate-sheet', { method: 'POST', body }))
+      dispatchEvent(new Event('item-rates')) // the sidebar's count of changed rates
       onDone()
     } catch (err) {
       setError((err as Error).message)

@@ -22,6 +22,14 @@ export default function Layout() {
     api<Company[]>('/companies').then(setCompanies).catch(() => {})
   }, [])
   useEffect(() => setDrawer(false), [location.pathname])
+  const [rateChanges, setRateChanges] = useState(0) // this workspace's items whose tender rate changed
+  useEffect(() => {
+    if (!ws || ws === 'overall') return
+    const load = () => api<{ count: number }>(`/items-rate-changed?ws=${ws}`).then((r) => setRateChanges(r.count)).catch(() => {})
+    load()
+    addEventListener('item-rates', load) // sent by the Items page after a change
+    return () => removeEventListener('item-rates', load)
+  }, [ws])
 
   const workspace = WORKSPACES.find((w) => w.id === ws)
   if (!workspace) return <Navigate to="/canteen" replace />
@@ -55,7 +63,8 @@ export default function Layout() {
         <aside className={`sidebar${drawer ? ' open' : ''}`}>
           <nav>
             {nav.map((item) => (
-              <SideItem key={item.key} item={item} ws={workspace.id} page={page ?? ''} />
+              <SideItem key={item.key} item={item} ws={workspace.id} page={page ?? ''}
+                badge={item.key === 'items' ? rateChanges : 0} />
             ))}
           </nav>
           <div className="company">
@@ -106,7 +115,7 @@ export default function Layout() {
   )
 }
 
-function SideItem({ item, ws, page }: { item: NavItem; ws: string; page: string }) {
+function SideItem({ item, ws, page, badge }: { item: NavItem; ws: string; page: string; badge: number }) {
   const inside = item.children?.some((c) => c.key === page) ?? false
   const [open, setOpen] = useState(inside)
   const Icon = item.icon
@@ -115,6 +124,7 @@ function SideItem({ item, ws, page }: { item: NavItem; ws: string; page: string 
     return (
       <NavLink end to={`/${ws}${item.key ? `/${item.key}` : ''}`} className="side-link">
         <Icon size={17} /> <span>{item.label}</span>
+        {badge > 0 && <b className="side-count" title="Items whose tender rate changed">{badge}</b>}
       </NavLink>
     )
   }

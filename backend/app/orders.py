@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session, selectinload
 from .auth import current_user, get_db, owner_only
 from .challans import Month, by_name, month_range, names, ws_db
 from .excel import xlsx_response
-from .masters import Clean, commit, load, rate_on, row
+from .masters import Clean, commit, load, rate_on, row, ws_item, ws_items
 from .models import (WS_CATEGORIES, Challan, ChallanLine, Company, DemandLine, DemandOrder, Item, OrderEmail,
                      OrderItemName, Party, Project, PurchaseBill, PurchaseLine, Setting, User)
 
@@ -134,6 +134,7 @@ def test_email(_: User = Depends(owner_only), db: Session = Depends(get_db)):
 class DLineIn(Clean):
     written: str | None = Field(None, max_length=300)  # as on the jail's order
     item_id: str | None = None
+    category: Literal["dry", "wet", "ration", "vegetable"] | None = None  # blank: the order's, else the item's
     qty: Decimal = Field(ge=0)
     vendor_id: str | None = None
     sure: bool = True  # False: the AI's guess, not checked yet
@@ -147,7 +148,8 @@ class OrderIn(Clean):
     received_date: dt.date | None = None
     received_via: Literal["whatsapp", "email", "hand", "portal", "other"] | None = None
     project_id: str
-    category: Literal["dry", "wet", "ration", "vegetable"]
+    # each line has its own type now; an order-wide one still comes from devices with an older copy of the app
+    category: Literal["dry", "wet", "ration", "vegetable"] | None = None
     company_id: str | None = None  # blank: Raghav Enterprises
     delivery_place: str | None = Field(None, max_length=200)
     remark: str | None = None
@@ -300,13 +302,15 @@ def load_order(db: Session, id: str) -> DemandOrder:
     return load(db, DemandOrder, id, "order")
 
 
-def orders_query(month: str | None, project_id: str | None):
+def orders_query(month: str | None, project_id: str | None, category: str | None = None):
     q = select(DemandOrder).options(selectinload(DemandOrder.lines), selectinload(DemandOrder.emails))
     if month:
         start, end = month_range(month)
         q = q.where(DemandOrder.order_date >= start, DemandOrder.order_date < end)
     if project_id:
         q = q.where(DemandOrder.project_id == project_id)
+    if category:
+        q = q.where(DemandOrder.category.in_((category, "mixed")))
     return q.order_by(DemandOrder.order_date.desc(), DemandOrder.number.desc())
 
 
@@ -316,9 +320,9 @@ def order_months(db: Session = Depends(ws_db)):
 
 
 @router.get("/ws/{ws}/demand-orders")
-def list_orders(month: str | None = Month, project_id: str | None = None,
+def list_orders(month: str | None = Month, project_id: str | None = None, category: str | None = None,
                 status_is: Literal["pending", "partial", "completed"] | None = None, db: Session = Depends(ws_db)):
-    orders = list(db.scalars(orders_query(month, project_id)))
+    orders = list(db.scalars(orders_query(month, project_id, category)))
     lk, sup = lookups(db), supplied(db, orders)
     out = [summary(o, lk, sup) for o in orders]
     return [r for r in out if not status_is or r["status"] == status_is]
@@ -339,35 +343,43 @@ def get_order(id: str, db: Session = Depends(ws_db)):
 # ---- writing ----
 
 def save_order(db: Session, o: DemandOrder | None, data: OrderIn) -> dict:
-    ws = db.info["workspace"]
-    if data.category not in WS_CATEGORIES[ws]:
-        raise HTTPException(400, f"Pick {' or '.join(WS_CATEGORIES[ws])}")
+    cats = WS_CATEGORIES[db.info["workspace"]]
+    if data.category and data.category not in cats:
+        raise HTTPException(400, f"Orders here are {' or '.join(cats)}")
     jail = load(db, Project, data.project_id, "jail")
     company = load(db, Company, data.company_id, "company") if data.company_id else \
         by_name(db, Company, "Raghav Enterprises", "company")
     if db.scalar(select(DemandOrder.id).where(DemandOrder.project_id == jail.id, DemandOrder.number == data.number,
                                               DemandOrder.id != (o and o.id))):
         raise HTTPException(409, f"{jail.code} order {data.number} is already entered")
-    items = set(db.scalars(select(Item.id)))
+    items = ws_items(db)
     vendors = set(db.scalars(select(Party.id).where(Party.type == "vendor")))
     lines = []
     for n, l in enumerate(data.lines, 1):
-        if l.item_id and l.item_id not in items:
-            raise HTTPException(400, f"Line {n}: pick an item from the list")
+        if l.item_id:
+            ws_item(db, items, l.item_id, n)
         if not (l.item_id or l.written):
             raise HTTPException(400, f"Line {n}: pick an item")
         if l.vendor_id and l.vendor_id not in vendors:
             raise HTTPException(400, f"Line {n}: pick a vendor")
+        item = items.get(l.item_id)
+        cat = l.category or data.category or (item.category if item and item.category in cats else cats[0])
+        if cat not in cats:
+            raise HTTPException(400, f"Line {n}: items here are {' or '.join(cats)}")
         if l.item_id and l.written and l.sure:
             learn_written(db, l.written, l.item_id)
-        lines.append(DemandLine(position=n, written=l.written, item_id=l.item_id, qty=l.qty, vendor_id=l.vendor_id,
-                                sure=l.sure or not l.item_id, remark=l.remark))
+        lines.append(DemandLine(position=n, written=l.written, item_id=l.item_id, category=cat, qty=l.qty,
+                                vendor_id=l.vendor_id, sure=l.sure or not l.item_id, remark=l.remark))
+    for l in data.lines:
+        if l.item_id and l.vendor_id:
+            items[l.item_id].default_vendor_id = l.vendor_id  # the next order of this item pre-fills this vendor
     o = o or DemandOrder()
     for old in o.lines:
         db.delete(old)  # explicit, so each removed line is in the audit log
-    for k in ("number", "order_date", "received_date", "received_via", "category", "delivery_place", "remark",
-              "attachment"):
+    for k in ("number", "order_date", "received_date", "received_via", "delivery_place", "remark", "attachment"):
         setattr(o, k, getattr(data, k))
+    kinds = {l.category for l in lines}
+    o.category = kinds.pop() if len(kinds) == 1 else "mixed"  # dry and wet on one order
     o.due_date = data.due_date or data.order_date + dt.timedelta(days=7)
     o.project_id, o.company_id, o.lines = jail.id, company.id, lines
     db.add(o)
@@ -529,15 +541,18 @@ def send_order(id: str, data: SendIn, db: Session = Depends(ws_db)):
 
 
 @router.get("/ws/{ws}/demand-orders-export")
-def export_orders(month: str | None = Month, project_id: str | None = None, db: Session = Depends(ws_db)):
-    orders = list(db.scalars(orders_query(month, project_id)))
+def export_orders(month: str | None = Month, project_id: str | None = None, category: str | None = None,
+                  db: Session = Depends(ws_db)):
+    orders = list(db.scalars(orders_query(month, project_id, category)))
     lk, sup = lookups(db), supplied(db, orders)
     rows = []
     for o in reversed(orders):
         jail, st = lk["jails"].get(o.project_id), status(o, sup)
         for l in o.lines:
+            if category and l.category != category:
+                continue
             item, vendor = lk["items"].get(l.item_id), lk["vendors"].get(l.vendor_id)
-            rows.append([f"{o.order_date:%d-%m-%Y}", o.number, jail and jail.code, o.category, item and item.name,
+            rows.append([f"{o.order_date:%d-%m-%Y}", o.number, jail and jail.code, l.category, item and item.name,
                          l.written, float(l.qty), item and item.unit, vendor and vendor.name,
                          float(sup.get((o.id, l.item_id), 0)), st])
     return xlsx_response(f"Demand orders {month or 'all'}.xlsx",

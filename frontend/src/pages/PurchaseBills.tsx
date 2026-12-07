@@ -4,8 +4,8 @@ import { Check, FileSpreadsheet, Paperclip, Plus, Sparkles, Trash2 } from 'lucid
 import { api, download } from '../api'
 import { save as send } from '../outbox'
 import type { Company, Ctx } from '../nav'
-import type { BillDraft, Item, Party, PurchaseBill, PurchaseBillDetail } from '../types'
-import { FileField, Modal, dmy, monthName, rupees, today, useApi } from '../ui'
+import type { BillDraft, Party, Project, PurchaseBill, PurchaseBillDetail } from '../types'
+import { FileField, Modal, dmy, monthName, rupees, today, useApi, useWsItems } from '../ui'
 import { useMonth } from './Money'
 
 /** Purchase bills of this workspace. Each line keeps the vendor's name for the item; unmatched names are flagged. */
@@ -61,13 +61,13 @@ export default function PurchaseBills() {
       <div className="card scroll-x">
         <table className="table hover">
           <thead>
-            <tr><th>Date</th><th>Vendor</th><th>Bill no</th><th>Billed to</th><th className="right">Items</th>
+            <tr><th>Date</th><th>Vendor</th><th>Bill no</th><th>Billed to</th><th>Purchased for</th><th className="right">Items</th>
               <th className="right">Total</th><th className="right">Paid</th><th className="right">Balance</th><th /></tr>
           </thead>
           <tbody>
             {rows.map((b) => (
               <tr key={b.id} onClick={() => setEditing(b.id)}>
-                <td>{dmy(b.date)}</td><td>{b.vendor}</td><td>{b.bill_no}</td><td>{b.company}</td>
+                <td>{dmy(b.date)}</td><td>{b.vendor}</td><td>{b.bill_no}</td><td>{b.company}</td><td>{b.jail}</td>
                 <td className="right">{b.line_count}{b.unmatched > 0 && <small className="tag red">{b.unmatched} not matched</small>}</td>
                 <td className="right">{rupees(b.total)}</td><td className="right">{rupees(b.paid)}</td>
                 <td className={`right${b.balance > 0 ? ' neg' : ''}`}>{rupees(b.balance)}</td>
@@ -80,7 +80,7 @@ export default function PurchaseBills() {
                 </td>
               </tr>
             ))}
-            {list.data && !rows.length && <tr><td colSpan={9} className="muted">No purchase bills here yet.</td></tr>}
+            {list.data && !rows.length && <tr><td colSpan={10} className="muted">No purchase bills here yet.</td></tr>}
           </tbody>
         </table>
       </div>
@@ -101,9 +101,11 @@ const round2 = (n: number) => Math.round(n * 100) / 100
 function PurchaseForm({ ws, id, companyId, onClose, onSaved }: {
   ws: string; id: string; companyId: string | null; onClose: () => void; onSaved: () => void
 }) {
-  const items = useApi<Item[]>('/items')
+  const items = useWsItems()
   const parties = useApi<Party[]>('/parties')
   const companies = useApi<Company[]>('/companies')
+  const jails = useApi<Project[]>('/projects')
+  const autoNo = ws === 'gat2' // Gat 2 numbers its own bills; elsewhere it is the vendor's number
   const [head, setHead] = useState<Record<string, string>>({ date: today() })
   const [rows, setRows] = useState<Row[]>([blank()])
   const [error, setError] = useState('')
@@ -114,10 +116,15 @@ function PurchaseForm({ ws, id, companyId, onClose, onSaved }: {
   const vendorNames = useApi<{ vendor_name: string; item_name: string }[]>(head.party_id ? `/parties/${head.party_id}/item-names` : null)
 
   useEffect(() => {
-    if (id === 'new') return
+    if (id === 'new') {
+      // offline this fails quietly: a blank Gat 2 number is filled in by the server
+      api<{ bill_no: string | null; project_id: string | null }>(`/ws/${ws}/purchase-bill-defaults`).then((d) =>
+        setHead((h) => ({ bill_no: d.bill_no ?? '', project_id: d.project_id ?? '', ...h }))).catch(() => {})
+      return
+    }
     api<PurchaseBillDetail>(`/ws/${ws}/purchase-bills/${id}`).then((b) => {
       setVersion(b.version)
-      setHead({ party_id: b.party_id, bill_no: b.bill_no, date: b.date, company_id: b.company_id,
+      setHead({ party_id: b.party_id, bill_no: b.bill_no, date: b.date, company_id: b.company_id, project_id: b.project_id ?? '',
         round_off: b.round_off ? String(b.round_off) : '', remark: b.remark ?? '', attachment: b.attachment ?? '' })
       setRows(b.lines.map((l) => ({ vendor_item: l.vendor_item, item: l.item_name ?? '', qty: String(l.qty),
         rate: String(l.rate), gst_rate: String(l.gst_rate) })))
@@ -203,11 +210,19 @@ function PurchaseForm({ ws, id, companyId, onClose, onSaved }: {
               {parties.data?.filter((p) => p.type === 'vendor').map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           </label>
-          <label><span>Bill no *</span><input required value={head.bill_no ?? ''} onChange={(e) => setH('bill_no', e.target.value)} /></label>
+          <label><span>Bill no{autoNo ? '' : ' *'}</span><input required={!autoNo} value={head.bill_no ?? ''}
+            placeholder={autoNo ? 'next number' : ''} onChange={(e) => setH('bill_no', e.target.value)} /></label>
           <label><span>Bill date *</span><input type="date" required value={head.date ?? ''} onChange={(e) => setH('date', e.target.value)} /></label>
           <label><span>Billed to</span>
             <select value={head.company_id || companyId || ''} onChange={(e) => setH('company_id', e.target.value)}>
               {companies.data?.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </label>
+          <label><span>Purchased for</span>
+            <select value={head.project_id ?? ''} onChange={(e) => setH('project_id', e.target.value)}>
+              <option value="">—</option>
+              {jails.data?.filter((j) => j.workspaces.includes(ws) || j.id === head.project_id)
+                .map((j) => <option key={j.id} value={j.id}>{j.name}</option>)}
             </select>
           </label>
         </div>

@@ -13,9 +13,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .auth import current_user, get_db
+from .auth import current_user, get_db, owner_only
+from .db import now
 from .excel import clean_name, read_rate_sheet, xlsx_response
-from .models import Item, ItemRate, Party, Project, VendorItemName
+from .models import WS_CATEGORIES, Item, ItemRate, Party, Project, VendorItemName
 
 router = APIRouter(prefix="/api", dependencies=[Depends(current_user)])
 
@@ -115,10 +116,14 @@ def _plain(v):
     return float(v) if isinstance(v, Decimal) else v.isoformat() if isinstance(v, (date, datetime)) else str(v)
 
 
+# Columns added after launch: left out while empty, so versions saved in an outbox before the column existed still match.
+LATER_COLUMNS = {"delivery_to"}
+
+
 def snapshot(obj, lines=None) -> dict:
     """A record as stored, ready for JSON. created_at is left out: it reads back from SQLite without its time zone."""
     def own(o):
-        return {k: v for k, v in row(o).items() if k != "created_at"}
+        return {k: v for k, v in row(o).items() if k != "created_at" and not (k in LATER_COLUMNS and v is None)}
     out = own(obj) | ({"lines": [own(l) for l in lines]} if lines is not None else {})
     return json.loads(json.dumps(out, default=_plain))  # Decimal 2800 and 2800.000 both become 2800.0
 
@@ -253,6 +258,37 @@ def remove_item_name(id: str, db: Session = Depends(get_db)):
 
 
 # ---- items and dated rates ----
+# Each item lives in the one workspace that has its category (Canteen: dry and wet; Gat 1: ration; Gat 2: vegetable).
+
+Workspace = Literal["canteen", "gat1", "gat2"]
+WS_NAMES = {"canteen": "Canteen", "gat1": "Gat 1", "gat2": "Gat 2"}
+
+
+def ws_name(category: str) -> str:
+    return next(WS_NAMES[ws] for ws, cats in WS_CATEGORIES.items() if category in cats)
+
+
+def ws_items(db: Session) -> dict[str, Item]:
+    """The items of the session's workspace, by id."""
+    cats = WS_CATEGORIES[db.info["workspace"]]
+    return {i.id: i for i in db.scalars(select(Item).where(Item.category.in_(cats)))}
+
+
+def ws_item(db: Session, items: dict[str, Item], item_id: str, n: int) -> Item:
+    """Line n's item, which must be one of `items` (this workspace's): else a clear 400."""
+    if item_id in items:
+        return items[item_id]
+    other = db.get(Item, item_id)
+    if other is None:
+        raise HTTPException(400, f"Line {n}: pick an item from the list")
+    raise HTTPException(400, f"Line {n}: {other.name} is a {ws_name(other.category)} item, not one of this workspace's")
+
+
+def flag_rate_change(db: Session, item_id: str, was: Decimal, day: date):
+    """Shows the item as "Rate changed" until the owner marks it checked."""
+    item = db.get(Item, item_id)
+    item.rate_changed_at, item.rate_was, item.rate_changed_from = now(), was, day
+
 
 def rate_on(db: Session, item_id: str, day: date) -> ItemRate | None:
     """The rate in force on a day: the latest one that started on or before it."""
@@ -266,10 +302,13 @@ def set_rate(db: Session, item_id: str, day: date, rate: Decimal, mrp: Decimal |
     cur = rate_on(db, item_id, day)
     if cur and cur.rate == rate and cur.mrp == mrp:
         return False
+    was = cur and cur.rate  # None: the item's first rate, not a change
     if cur and cur.effective_from == day:
         cur.rate, cur.mrp = rate, mrp  # same start date: correct it in place
     else:
         db.add(ItemRate(item_id=item_id, effective_from=day, rate=rate, mrp=mrp))
+    if was is not None and was != rate:
+        flag_rate_change(db, item_id, was, day)
     return True
 
 
@@ -283,14 +322,19 @@ def items_out(db: Session, items: list[Item], day: date | None = None) -> list[d
     out = []
     for i in items:
         r = current.get(i.id)
+        new = i.rate_changed_at and rate_on(db, i.id, i.rate_changed_from)  # what the changed rate is now
         out.append({**row(i), "rate": r and r.rate, "mrp": r and r.mrp,
-                    "rate_from": r and r.effective_from, "default_vendor": vendors.get(i.default_vendor_id)})
+                    "rate_from": r and r.effective_from, "default_vendor": vendors.get(i.default_vendor_id),
+                    "rate_new": new and new.rate})
     return out
 
 
 def save_item(db: Session, item: Item | None, data: ItemIn) -> dict:
     values = data.to_db()
-    check_unique(db, Item, values, "item", own_id=item and item.id)
+    # one name, one item, in one workspace: say which workspace already has it
+    taken = db.scalar(select(Item).where(func.lower(Item.name) == values["name"].lower(), Item.id != (item and item.id)))
+    if taken:
+        raise HTTPException(409, f"{taken.name} is already an item in {ws_name(taken.category)}")
     if values["default_vendor_id"]:
         load(db, Party, values["default_vendor_id"], "vendor")
     if item is None:
@@ -306,9 +350,30 @@ def save_item(db: Session, item: Item | None, data: ItemIn) -> dict:
     return items_out(db, [item])[0]
 
 
+def items_of(db: Session, ws: str | None) -> list[Item]:
+    q = select(Item).order_by(Item.name)
+    return list(db.scalars(q.where(Item.category.in_(WS_CATEGORIES[ws])) if ws else q))
+
+
 @router.get("/items")
-def list_items(db: Session = Depends(get_db)):
-    return items_out(db, list(db.scalars(select(Item).order_by(Item.name))))
+def list_items(ws: Workspace | None = None, db: Session = Depends(get_db)):
+    """All items, or one workspace's."""
+    return items_out(db, items_of(db, ws))
+
+
+@router.get("/items-rate-changed")
+def count_rate_changed(ws: Workspace, db: Session = Depends(get_db)):
+    """For the sidebar badge: the workspace's items whose rate changed and is not checked yet."""
+    return {"count": db.scalar(select(func.count()).select_from(Item).where(
+        Item.category.in_(WS_CATEGORIES[ws]), Item.rate_changed_at.is_not(None)))}
+
+
+@router.post("/items/{id}/rate-checked")
+def mark_rate_checked(id: str, _=Depends(owner_only), db: Session = Depends(get_db)):
+    item = load(db, Item, id, "item")
+    item.rate_changed_at = item.rate_was = item.rate_changed_from = None
+    commit(db, "item")
+    return items_out(db, [item])[0]
 
 
 @router.post("/items")
@@ -344,14 +409,16 @@ def add_rate(id: str, data: RateIn, db: Session = Depends(get_db)):
 
 @router.delete("/item-rates/{id}")
 def remove_rate(id: str, db: Session = Depends(get_db)):
-    db.delete(load(db, ItemRate, id, "rate"))
+    r = load(db, ItemRate, id, "rate")
+    flag_rate_change(db, r.item_id, r.rate, r.effective_from)
+    db.delete(r)
     commit(db, "rate")
     return {"ok": True}
 
 
 @router.get("/items-export")
-def export_items(db: Session = Depends(get_db)):
-    items = items_out(db, list(db.scalars(select(Item).order_by(Item.name))))
+def export_items(ws: Workspace | None = None, db: Session = Depends(get_db)):
+    items = items_out(db, items_of(db, ws))
     return xlsx_response("Items.xlsx", [
         "Item", "HSN", "GST %", "Unit", "Category", "Rate", "MRP", "Rate from",
         "Default vendor", "Weight", "Active",

@@ -83,6 +83,10 @@ class Item(IdMixin, Base):
     default_vendor_id: Mapped[str | None] = mapped_column(ForeignKey("parties.id", ondelete="SET NULL"))
     active: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(default=now)
+    # Set when its tender rate changes (not its first rate); cleared when the owner marks it checked.
+    rate_changed_at: Mapped[datetime | None]
+    rate_was: Mapped[Decimal | None] = mapped_column(Money)  # the rate before that change
+    rate_changed_from: Mapped[date | None]  # the changed rate's start date
     # ORM cascades (not only the database's) so each removed rate is also in the audit log.
     rates: Mapped[list["ItemRate"]] = relationship(cascade="all, delete-orphan")
     vendor_names: Mapped[list["VendorItemName"]] = relationship(cascade="all, delete-orphan")
@@ -147,6 +151,7 @@ class Challan(IdMixin, Base):
     category: Mapped[str] = mapped_column(String(10))  # its lines' type: dry, wet or mixed in Canteen; ration; vegetable
     company_id: Mapped[str] = mapped_column(String(36))  # Raghav or Rama
     billing_id: Mapped[str] = mapped_column(String(36))  # party on the full-value challan: NCCF
+    delivery_to: Mapped[str | None] = mapped_column(String(200))  # where in the jail it went, printed on the challans
     remark: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(default=now)
     lines: Mapped[list["ChallanLine"]] = relationship(
@@ -252,6 +257,7 @@ class PurchaseBill(IdMixin, Base):
     bill_no: Mapped[str] = mapped_column(String(50))
     date: Mapped[date]
     company_id: Mapped[str] = mapped_column(String(36))  # billed to Raghav or Rama
+    project_id: Mapped[str | None] = mapped_column(String(36))  # purchased for: the jail
     round_off: Mapped[Decimal] = mapped_column(Money, default=0)
     remark: Mapped[str | None] = mapped_column(Text)
     attachment: Mapped[str | None] = mapped_column(String(100))
@@ -360,6 +366,7 @@ class PurchaseDoc(IdMixin, Base):
     party_id: Mapped[str] = mapped_column(String(36))  # vendor
     company_id: Mapped[str] = mapped_column(String(36))
     bill_id: Mapped[str | None] = mapped_column(String(36))  # a return: the bill it is against
+    supply_to: Mapped[str | None] = mapped_column(String(150))  # an order: where the vendor delivers
     remark: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(default=now)
     lines: Mapped[list["PurchaseDocLine"]] = relationship(
@@ -411,7 +418,7 @@ class DemandOrder(IdMixin, Base):
     received_date: Mapped[date | None]
     received_via: Mapped[str | None] = mapped_column(String(10))  # one of ORDER_VIA
     project_id: Mapped[str] = mapped_column(String(36))
-    category: Mapped[str] = mapped_column(String(10))  # dry or wet in Canteen; ration; vegetable
+    category: Mapped[str] = mapped_column(String(10))  # its lines' type: dry, wet or mixed in Canteen; ration; vegetable
     company_id: Mapped[str] = mapped_column(String(36))  # who orders from the vendors: Raghav or Rama
     delivery_place: Mapped[str | None] = mapped_column(String(200))  # gate or section
     remark: Mapped[str | None] = mapped_column(Text)
@@ -428,6 +435,8 @@ class DemandLine(IdMixin, Base):
     position: Mapped[int]
     written: Mapped[str | None] = mapped_column(String(300))  # as on the jail's order
     item_id: Mapped[str | None] = mapped_column(String(36))  # None: not matched yet
+    # dry or wet: one Canteen order can carry both (Dec 2026); set on every line, older ones from their order
+    category: Mapped[str | None] = mapped_column(String(10))
     qty: Mapped[Decimal] = mapped_column(Money)
     vendor_id: Mapped[str | None] = mapped_column(String(36))
     sure: Mapped[bool] = mapped_column(default=True)  # False: the AI was unsure; shown in orange

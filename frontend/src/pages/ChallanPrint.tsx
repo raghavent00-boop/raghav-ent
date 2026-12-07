@@ -1,11 +1,26 @@
 import { useEffect, useState } from 'react'
 import { createPortal, flushSync } from 'react-dom'
-import { FileSpreadsheet, Printer, X } from 'lucide-react'
+import { Columns3, FileSpreadsheet, Printer, X } from 'lucide-react'
 import { api, download } from '../api'
 import type { Challan, ChallanDoc } from '../types'
 import { dmy, qty, rupees } from '../ui'
 
 type Docs = { challan: Challan & { jail: string | null; jail_address: string | null }; documents: ChallanDoc[] }
+type Kind = ChallanDoc['kind']
+
+/** Columns that can be left off each kind of challan; item name and quantity always print. */
+const OPTIONAL: Record<Kind, [string, string][]> = {
+  billing: [['sr', 'Sr no'], ['remark', 'Remark']],
+  company: [['sr', '#'], ['hsn', 'HSN'], ['rate', 'Rate'], ['taxable', 'Taxable'], ['gst', 'GST'], ['amount', 'Amount']],
+}
+const COLS_KEY = 'dc-columns'
+export type Columns = Record<Kind, string[]>
+
+/** The columns picked on this device (all of them until changed); the server's PDFs follow them too. */
+export const savedColumns = (): Columns => ({
+  billing: OPTIONAL.billing.map(([k]) => k), company: OPTIONAL.company.map(([k]) => k),
+  ...JSON.parse(localStorage.getItem(COLS_KEY) ?? '{}'),
+})
 
 /** The challans one DC prints as: the billing party's full one (laid out like NCCF's printed form)
  *  and the company's, each at most ₹99,997 with GST. Each prints or saves as PDF under its export name. */
@@ -14,6 +29,7 @@ export default function ChallanPrint({ ws, id, onClose }: { ws: string; id: stri
   const [data, setData] = useState<Docs | null>(null)
   const [only, setOnly] = useState<number | null>(null)
   const [error, setError] = useState('')
+  const [cols, setCols] = useState(savedColumns)
 
   useEffect(() => {
     api<Docs>(`/ws/${ws}/challans/${id}/documents?basis=${basis}`).then(setData).catch((e) => setError(e.message))
@@ -33,6 +49,12 @@ export default function ChallanPrint({ ws, id, onClose }: { ws: string; id: stri
     document.title = title
     setOnly(null)
   }
+  const toggle = (kind: Kind, key: string) => {
+    const next = { ...cols, [kind]: cols[kind].includes(key) ? cols[kind].filter((k) => k !== key) : [...cols[kind], key] }
+    localStorage.setItem(COLS_KEY, JSON.stringify(next))
+    setCols(next)
+  }
+  const nameOf = (kind: Kind) => data?.documents.find((d) => d.kind === kind)?.vendor
 
   return createPortal(
     <div className="print-view" role="dialog" aria-label="Print challans">
@@ -45,6 +67,20 @@ export default function ChallanPrint({ ws, id, onClose }: { ws: string; id: stri
             </button>
           ))}
         </div>
+        <details className="col-picker">
+          <summary className="btn"><Columns3 size={15} /> Columns</summary>
+          <div className="col-menu">
+            {(['billing', 'company'] as const).map((kind) => (
+              <fieldset key={kind}>
+                <legend>{kind === 'billing' ? `${nameOf(kind) ?? 'NCCF'} challan` : `${nameOf(kind) ?? 'Company'} challans`}</legend>
+                <label><input type="checkbox" checked disabled /> Item name and quantity</label>
+                {OPTIONAL[kind].map(([k, l]) => (
+                  <label key={k}><input type="checkbox" checked={cols[kind].includes(k)} onChange={() => toggle(kind, k)} /> {l}</label>
+                ))}
+              </fieldset>
+            ))}
+          </div>
+        </details>
         <span className="spacer" />
         <button className="pill blue" onClick={() => print(null)} disabled={!data}><Printer size={15} /> Print all</button>
         <button className="icon-btn" aria-label="Close" onClick={onClose}><X size={18} /></button>
@@ -58,7 +94,8 @@ export default function ChallanPrint({ ws, id, onClose }: { ws: string; id: stri
             <button className="btn" onClick={() => download(`/ws/${ws}/challans/${id}/excel?basis=${basis}&doc=${i}`,
               `${d.file_name}.xlsx`).catch((e) => setError(e.message))}><FileSpreadsheet size={14} /> Excel</button>
           </div>
-          {d.kind === 'billing' ? <BillingDoc d={d} c={data.challan} /> : <CompanyDoc d={d} c={data.challan} />}
+          {d.kind === 'billing' ? <BillingDoc d={d} c={data.challan} cols={cols.billing} />
+            : <CompanyDoc d={d} c={data.challan} cols={cols.company} />}
         </section>
       ))}
     </div>,
@@ -66,7 +103,10 @@ export default function ChallanPrint({ ws, id, onClose }: { ws: string; id: stri
   )
 }
 
-function BillingDoc({ d, c }: { d: ChallanDoc; c: Docs['challan'] }) {
+type DocProps = { d: ChallanDoc; c: Docs['challan']; cols: string[] }
+
+function BillingDoc({ d, c, cols }: DocProps) {
+  const on = (k: string) => cols.includes(k)
   return (
     <div className="sheet">
       <header className="sheet-head center">
@@ -78,11 +118,15 @@ function BillingDoc({ d, c }: { d: ChallanDoc; c: Docs['challan'] }) {
         <span><b>DELIVERY CHALLAN NUMBER :-</b> <big>{c.number}</big></span>
       </div>
       <p className="sheet-to">Delivered to: {c.jail}{c.order_no && ` · Order no ${c.order_no}`}{c.order_date && ` dated ${dmy(c.order_date)}`}</p>
+      {c.delivery_to && <p className="sheet-to">Delivery to: {c.delivery_to}</p>}
       <table className="sheet-table">
-        <thead><tr><th>SR NO</th><th>ITEM NAME</th><th>QTY</th><th>REMARK</th></tr></thead>
+        <thead><tr>{on('sr') && <th>SR NO</th>}<th>ITEM NAME</th><th>QTY</th>{on('remark') && <th>REMARK</th>}</tr></thead>
         <tbody>
           {d.lines.map((l, i) => (
-            <tr key={i}><td className="center">{i + 1}</td><td>{l.item}</td><td className="right">{qty(l.qty)} {l.unit}</td><td>{l.remark}</td></tr>
+            <tr key={i}>
+              {on('sr') && <td className="center">{i + 1}</td>}<td>{l.item}</td><td className="right">{qty(l.qty)} {l.unit}</td>
+              {on('remark') && <td>{l.remark}</td>}
+            </tr>
           ))}
         </tbody>
       </table>
@@ -99,7 +143,8 @@ function BillingDoc({ d, c }: { d: ChallanDoc; c: Docs['challan'] }) {
   )
 }
 
-function CompanyDoc({ d, c }: { d: ChallanDoc; c: Docs['challan'] }) {
+function CompanyDoc({ d, c, cols }: DocProps) {
+  const on = (k: string) => cols.includes(k)
   return (
     <div className="sheet">
       <header className="sheet-head">
@@ -111,23 +156,34 @@ function CompanyDoc({ d, c }: { d: ChallanDoc; c: Docs['challan'] }) {
         <span><b>Date:</b> {dmy(c.date)}</span>
       </div>
       <p className="sheet-to">For: {c.jail}{c.order_no && ` · Order no ${c.order_no}`}</p>
+      {c.delivery_to && <p className="sheet-to">Delivery to: {c.delivery_to}</p>}
       <table className="sheet-table">
         <thead>
-          <tr><th>#</th><th>ITEM</th><th>HSN</th><th>QTY</th><th>RATE</th><th>TAXABLE</th><th>GST</th><th>AMOUNT</th></tr>
+          <tr>
+            {on('sr') && <th>#</th>}<th>ITEM</th>{on('hsn') && <th>HSN</th>}<th>QTY</th>{on('rate') && <th>RATE</th>}
+            {on('taxable') && <th>TAXABLE</th>}{on('gst') && <th>GST</th>}{on('amount') && <th>AMOUNT</th>}
+          </tr>
         </thead>
         <tbody>
           {d.lines.map((l, i) => (
             <tr key={i}>
-              <td className="center">{i + 1}</td><td>{l.item}</td><td>{l.hsn}</td><td className="right">{qty(l.qty)} {l.unit}</td>
-              <td className="right">{qty(l.rate)}</td><td className="right">{qty(l.taxable)}</td>
-              <td className="right">{qty(l.gst)} <small>({l.gst_rate}%)</small></td><td className="right">{qty(l.total)}</td>
+              {on('sr') && <td className="center">{i + 1}</td>}<td>{l.item}</td>{on('hsn') && <td>{l.hsn}</td>}
+              <td className="right">{qty(l.qty)} {l.unit}</td>{on('rate') && <td className="right">{qty(l.rate)}</td>}
+              {on('taxable') && <td className="right">{qty(l.taxable)}</td>}
+              {on('gst') && <td className="right">{qty(l.gst)} <small>({l.gst_rate}%)</small></td>}
+              {on('amount') && <td className="right">{qty(l.total)}</td>}
             </tr>
           ))}
         </tbody>
-        <tfoot>
-          <tr><td /><td><b>TOTAL</b></td><td /><td /><td /><td className="right">{qty(d.taxable)}</td><td className="right">{qty(d.gst)}</td>
-            <td className="right"><b>{rupees(d.total)}</b></td></tr>
-        </tfoot>
+        {(on('taxable') || on('gst') || on('amount')) && (
+          <tfoot>
+            <tr>
+              {on('sr') && <td />}<td><b>TOTAL</b></td>{on('hsn') && <td />}<td />{on('rate') && <td />}
+              {on('taxable') && <td className="right">{qty(d.taxable)}</td>}{on('gst') && <td className="right">{qty(d.gst)}</td>}
+              {on('amount') && <td className="right"><b>{rupees(d.total)}</b></td>}
+            </tr>
+          </tfoot>
+        )}
       </table>
       <div className="sheet-foot">
         <div><p>Receiver's signature</p></div>

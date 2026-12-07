@@ -122,6 +122,16 @@ hand-written step (or Alembic) when it first comes up. Hosting on a server comes
 
 To keep the database files somewhere else (a test folder, a server disk), set `APP_DATA_DIR` before starting the backend.
 
+Updates of Dec 2026 (the client's list): each workspace has its **own items** (Canteen: dry and wet, Gat 1: ration,
+Gat 2: vegetable); pickers offer only those, and a line with another workspace's item is refused. A name belongs to one
+workspace only. A changed **tender rate** flags the item (red tag, filter, a count on the sidebar) until the owner
+presses Mark checked. **Demand orders** remember each item's vendor (it becomes the item's default vendor), have an
+Edit button, and carry dry/wet per line. **DCs** have Delivery To, a CC box per line (blank = delivered - accepted),
+a Columns picker when printing, and on the list tick boxes to download (zip of PDFs), share (WhatsApp where the
+browser can share files) or email many at once. **Home** shows sales vs purchases for 6 months and the month by jail
+and type. **Purchase bills** have Purchased for (the jail); in Gat 2 the bill number fills in by itself. **Purchase
+orders** have Supply to. All of these add only nullable columns, so the data keeps working.
+
 ## Supabase (optional)
 
 The app runs on the files in `data/` unless `backend/.env` sets `DATABASE_URL`. To move to Supabase:

@@ -128,9 +128,10 @@ def create_tables(engine):
     Base.metadata.create_all(engine, tables=tables("global"))
     with engine.begin() as c:
         _add_new_columns(c, tables("global"), None)
-    from .models import Challan, ChallanLine
+    from .models import Challan, ChallanLine, DemandLine, DemandOrder
 
     lines, dcs = ChallanLine.__table__, Challan.__table__
+    dlines, orders = DemandLine.__table__, DemandOrder.__table__
     for ws in WORKSPACES:  # the same workspace tables in each workspace file / schema
         Base.metadata.create_all(_ws_engine(engine, ws), tables=tables("ws"))
         with _ws_engine(engine, ws).begin() as c:
@@ -138,6 +139,9 @@ def create_tables(engine):
             # DC lines got their own dry / wet in Dec 2026: lines saved before that take their DC's
             c.execute(lines.update().where(lines.c.category.is_(None)).values(
                 category=select(dcs.c.category).where(dcs.c.id == lines.c.challan_id).scalar_subquery()))
+            # demand order lines likewise, from their order
+            c.execute(dlines.update().where(dlines.c.category.is_(None)).values(
+                category=select(orders.c.category).where(orders.c.id == dlines.c.order_id).scalar_subquery()))
 
 
 def _add_new_columns(conn, tables, schema):

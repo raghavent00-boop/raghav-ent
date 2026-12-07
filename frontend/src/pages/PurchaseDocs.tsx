@@ -3,8 +3,8 @@ import { useOutletContext } from 'react-router-dom'
 import { FileSpreadsheet, Plus, Printer, Trash2 } from 'lucide-react'
 import { api, download } from '../api'
 import type { Company, Ctx } from '../nav'
-import type { Item, Party, PurchaseBill, PurchaseDoc, PurchaseDocDetail } from '../types'
-import { Modal, dmy, monthName, rupees, today, useApi } from '../ui'
+import type { Party, Project, PurchaseBill, PurchaseDoc, PurchaseDocDetail } from '../types'
+import { Modal, dmy, monthName, rupees, today, useApi, useWsItems } from '../ui'
 import { DocPrint, ItemLines, blankLine, toRows, useLines, type LineRow } from './Docs'
 import { useMonth } from './Money'
 
@@ -93,7 +93,8 @@ function DocPrinter({ ws, kind, id, onClose }: { ws: string; kind: Kind; id: str
     <DocPrint title={kind === 'order' ? 'Purchase Order' : 'Debit Note'} from={d.company ?? ''}
       fileName={`${kind === 'order' ? 'PO' : 'DN'}${d.number}_${d.vendor ?? ''}`.replace(/[\\/:*?"<>|]/g, '-')}
       to={{ label: kind === 'order' ? 'To' : 'Returned to', name: d.vendor ?? '', address: d.vendor_address, gstin: d.vendor_gstin }}
-      meta={[['No', d.number], ['Date', dmy(d.date)], ...(d.bill_no ? [['Against bill', d.bill_no] as [string, string]] : [])]}
+      meta={[['No', d.number], ['Date', dmy(d.date)], ...(d.bill_no ? [['Against bill', d.bill_no] as [string, string]] : []),
+        ...(d.supply_to ? [['Supply to', d.supply_to] as [string, string]] : [])]}
       lines={d.lines} totals={[['Taxable', Math.round((d.total - gst) * 100) / 100], ['GST', Math.round(gst * 100) / 100], ['Total', d.total]]}
       note={d.remark ?? undefined} onClose={onClose} />
   )
@@ -101,7 +102,7 @@ function DocPrinter({ ws, kind, id, onClose }: { ws: string; kind: Kind; id: str
 
 function DocForm({ ws, kind, id, onClose, onSaved }: { ws: string; kind: Kind; id: string; onClose: () => void; onSaved: () => void }) {
   const { company } = useOutletContext<Ctx>()
-  const items = useApi<Item[]>('/items')
+  const items = useWsItems()
   const parties = useApi<Party[]>('/parties')
   const companies = useApi<Company[]>('/companies')
   const [head, setHead] = useState<Record<string, string>>({ date: today() })
@@ -109,13 +110,16 @@ function DocForm({ ws, kind, id, onClose, onSaved }: { ws: string; kind: Kind; i
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const bills = useApi<PurchaseBill[]>(kind === 'return' && head.party_id ? `/ws/${ws}/purchase-bills?party_id=${head.party_id}` : null)
+  const jails = useApi<Project[]>(kind === 'order' ? '/projects' : null)
+  const orders = useApi<PurchaseDoc[]>(kind === 'order' ? `/ws/${ws}/purchase-docs/order` : null)
+  const supplyTo = [...new Set([...(jails.data ?? []).map((j) => j.name), ...(orders.data ?? []).map((o) => o.supply_to ?? '')])].filter(Boolean)
   const lines = useLines(rows, items.data)
   const setH = (k: string, v: string) => setHead((h) => ({ ...h, [k]: v }))
 
   useEffect(() => {
     if (id === 'new') return
     api<PurchaseDocDetail>(`/ws/${ws}/purchase-docs/${kind}/${id}`).then((d) => {
-      setHead({ number: d.number, party_id: d.party_id, date: d.date, company_id: d.company_id, bill_id: d.bill_id ?? '', remark: d.remark ?? '' })
+      setHead({ number: d.number, party_id: d.party_id, date: d.date, company_id: d.company_id, bill_id: d.bill_id ?? '', supply_to: d.supply_to ?? '', remark: d.remark ?? '' })
       setRows(toRows(d.lines))
     }).catch((e) => setError(e.message))
   }, [ws, kind, id])
@@ -156,6 +160,12 @@ function DocForm({ ws, kind, id, onClose, onSaved }: { ws: string; kind: Kind; i
               {companies.data?.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </label>
+          {kind === 'order' && (
+            <label><span>Supply to</span>
+              <input list="supply-to" value={head.supply_to ?? ''} onChange={(e) => setH('supply_to', e.target.value)} />
+              <datalist id="supply-to">{supplyTo.map((s) => <option key={s} value={s} />)}</datalist>
+            </label>
+          )}
           {kind === 'return' && (
             <label><span>Against bill</span>
               <select value={head.bill_id ?? ''} onChange={(e) => setH('bill_id', e.target.value)}>

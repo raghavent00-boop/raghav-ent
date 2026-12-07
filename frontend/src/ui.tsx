@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useParams } from 'react-router-dom'
 import { X } from 'lucide-react'
 import { api, download } from './api'
+import type { Item } from './types'
 
 export const rupees = (n: number | null | undefined) =>
   n == null ? '—' : '₹ ' + n.toLocaleString('en-IN', { maximumFractionDigits: 3 })
@@ -29,6 +31,9 @@ export function useApi<T>(path: string | null) {
   useEffect(() => { reload() }, [reload])
   return { data, error, reload }
 }
+
+/** The items of the workspace in the address (Canteen: dry and wet; Gat 1: ration; Gat 2: vegetable). */
+export const useWsItems = () => useApi<Item[]>(`/items?ws=${useParams().ws}`)
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   useEffect(() => {

@@ -134,12 +134,27 @@ def newest(months: set[str], month: str | None) -> str:
     return month or max(months, default=f"{dt.date.today():%Y-%m}")
 
 
+def last_months(month: str, n: int = 6) -> list[str]:
+    """The n months ending with month, oldest first: 2026-02 -> 2025-09 .. 2026-02"""
+    y, m = map(int, month.split("-"))
+    return [f"{y + (m - k - 1) // 12}-{(m - k - 1) % 12 + 1:02d}" for k in range(n - 1, -1, -1)]
+
+
+def trend(db: Session, month: str) -> list[dict]:
+    """Sales and purchases per month for the 6 months to month, as on the tiles; a month with no DCs is zero."""
+    months = last_months(month)
+    per = {m: sums() for m in months}
+    for l, c in dc_lines(db, month_range(months[0])[0], month_period(month)[1]):
+        add(per[f"{c.date:%Y-%m}"], figures(l))
+    return [{"month": m, "sales": per[m]["sales"], "bought": per[m]["bought"]} for m in months]
+
+
 @router.get("/ws/{ws}/dashboard")
 def ws_dashboard(month: str | None = Month, db: Session = Depends(ws_db)):
     months = dc_months(db)
     month = newest(months, month)
-    return {**ws_summary(db, *month_period(month)), "month": month, "months": sorted(months, reverse=True),
-            "payable": pending_payments(db)["total"]}
+    return {**ws_summary(db, *month_period(month)), "trend": trend(db, month), "month": month,
+            "months": sorted(months, reverse=True), "payable": pending_payments(db)["total"]}
 
 
 @router.get("/dashboard")
@@ -151,17 +166,20 @@ def overall_dashboard(month: str | None = Month, _: User = Depends(current_user)
             months |= dc_months(w)
     month = newest(months, month)
     start, end = month_period(month)
-    parts, by_day = {}, sums()
+    parts, by_day, per = {}, sums(), defaultdict(sums)
     for ws in WORKSPACES:
         with workspace_session(ws) as w:
             parts[ws] = ws_summary(w, start, end)
+            for t in trend(w, month):
+                add(per[t.pop("month")], t)
         for d in parts[ws]["by_day"]:
             by_day[d["date"]] += d["sales"]
     keys = ("sales", "bought", "costed", "cost", "cc", "dc_count", "bills", "cc_pending", "not_invoiced", "receivable")
     total = {k: sum((p[k] for p in parts.values()), ZERO) for k in keys}
     return {**total, "margin": pct(total["costed"] - total["cost"], total["costed"]), "workspaces": parts,
             "by_day": [{"date": d, "sales": v} for d, v in sorted(by_day.items())],
-            "split": [s for p in parts.values() for s in p["split"]], "month": month, "months": sorted(months, reverse=True), "payable": pending_payments(db)["total"]}
+            "split": [s for p in parts.values() for s in p["split"]], "month": month,
+            "trend": [{"month": m, **t} for m, t in per.items()], "months": sorted(months, reverse=True), "payable": pending_payments(db)["total"]}
 
 
 # ---- reports ----

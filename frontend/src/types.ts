@@ -14,6 +14,10 @@ export type Item = {
   rate: number | null // the rate in force today
   mrp: number | null
   rate_from: string | null
+  rate_changed_at: string | null // set: the tender rate changed and the owner has not checked it yet
+  rate_was: number | null
+  rate_new: number | null // the changed rate, from rate_changed_from
+  rate_changed_from: string | null
 }
 
 export type Rate = { id: string; effective_from: string; rate: number; mrp: number | null }
@@ -87,6 +91,7 @@ export type Challan = {
   category: Item['category'] | 'mixed' // from its lines
   company_id: string
   billing_id: string
+  delivery_to: string | null // where in the jail it went; printed on the challans
   remark: string | null
   jail: string | null
   company: string | null
@@ -160,7 +165,7 @@ export type Pending = {
 
 export type PurchaseBill = {
   id: string; party_id: string; vendor: string | null; bill_no: string; date: string; company_id: string
-  company: string | null; round_off: number; remark: string | null; attachment: string | null
+  company: string | null; project_id: string | null; jail: string | null; round_off: number; remark: string | null; attachment: string | null
   line_count: number; unmatched: number; total: number; paid: number; returned: number; balance: number
 }
 
@@ -208,8 +213,8 @@ export type PaymentIn = {
 
 export type PurchaseDoc = {
   id: string; kind: 'order' | 'return'; number: string; date: string; party_id: string; vendor: string | null
-  company_id: string; company: string | null; bill_id: string | null; bill_no: string | null; remark: string | null
-  line_count: number; total: number
+  company_id: string; company: string | null; bill_id: string | null; bill_no: string | null; supply_to: string | null
+  remark: string | null; line_count: number; total: number
 }
 
 export type PurchaseDocDetail = PurchaseDoc & { lines: DocLineOut[]; vendor_address: string | null; vendor_gstin: string | null }
@@ -259,6 +264,7 @@ export type DemandLineOut = {
   id: string
   written: string | null
   item_id: string | null
+  category: string | null // dry or wet in Canteen; older lines took their order's
   qty: number
   vendor_id: string | null
   sure: boolean
@@ -296,9 +302,10 @@ export type OrderDraft = {
   number: string | null
   order_date: string | null
   project_id: string | null
-  category: string
+  category: string // the lines' type, or mixed
   attachment: string | null
-  lines: { written: string | null; item_id: string | null; qty: number; unit: string | null; vendor_id: string | null; sure: boolean }[]
+  lines: { written: string | null; item_id: string | null; category: string | null; qty: number; unit: string | null; vendor_id: string | null
+    sure: boolean }[]
 }
 
 export type BillDraft = {
@@ -322,6 +329,7 @@ export type WsSummary = {
 }
 export type DashboardData = WsSummary & {
   month: string; months: string[]; payable: number; workspaces?: Record<string, WsSummary>
+  trend: { month: string; sales: number; bought: number }[]  // the 6 months to `month`, oldest first
 }
 export type ReportDef = { key: string; group: string; title: string; filters: string[] }
 export type Cell = string | number | null

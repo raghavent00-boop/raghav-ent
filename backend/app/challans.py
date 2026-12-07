@@ -3,12 +3,19 @@
 A DC stores what was delivered, accepted and finally billed. Its printed challans are worked out
 when asked for, so a changed quantity re-splits them: one full-value challan of the billing party
 (NCCF) plus the company's challans, each at most Rs 99,997 with GST."""
+import base64
 import datetime as dt
+import io
 import re
+import smtplib
+import zipfile
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from email.message import EmailMessage
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
+from fpdf import FPDF
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
@@ -16,7 +23,8 @@ from sqlalchemy.orm import Session, selectinload
 from .auth import current_user
 from .db import workspace_session
 from .excel import xlsx_response
-from .masters import Clean, IfMatch, RecordId, check_version, commit, load, rate_on, row, snapshot, version
+from .masters import (Clean, IfMatch, RecordId, check_version, commit, load, rate_on, row, snapshot, version, ws_item,
+                      ws_items)
 from .models import WS_CATEGORIES, CCSettlement, Challan, ChallanLine, Company, Item, Party, Project, User
 
 router = APIRouter(prefix="/api/ws/{ws}")
@@ -64,12 +72,23 @@ class ChallanIn(Clean):
     category: Literal["dry", "wet", "ration", "vegetable"] | None = None
     company_id: str | None = None  # blank: Raghav Enterprises
     billing_id: str | None = None  # blank: NCCF
+    delivery_to: str | None = Field(None, max_length=200)
     remark: str | None = None
     lines: list[LineIn] = Field(min_length=1)
 
 
 class CCIn(BaseModel):
     cc_qty: Decimal | None  # null: back to delivered - accepted
+
+
+class PdfsIn(BaseModel):
+    ids: list[str] = Field(min_length=1)
+    basis: Basis = "final"
+    columns: dict[Literal["billing", "company"], list[str]] = {}  # optional columns to print; a kind left out: all
+
+
+class EmailIn(PdfsIn):
+    to: str = Field(max_length=120, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 class SettlementIn(Clean):
@@ -203,6 +222,12 @@ def challan_months(db: Session = Depends(ws_db)):
     return sorted({f"{d:%Y-%m}" for d in db.scalars(select(Challan.date).distinct())}, reverse=True)
 
 
+@router.get("/challan-delivery-to")
+def delivery_places(db: Session = Depends(ws_db)):
+    """Delivery To values typed on earlier DCs, to suggest them again."""
+    return sorted(db.scalars(select(Challan.delivery_to).where(Challan.delivery_to.is_not(None)).distinct()))
+
+
 @router.get("/challans")
 def list_challans(month: str | None = Month, project_id: str | None = None, category: str | None = None,
                   db: Session = Depends(ws_db)):
@@ -248,18 +273,153 @@ def challan_excel(id: str, basis: Basis = "final", doc: int = Query(0, ge=0), db
                          ["#", "Item", "HSN", "Unit", "Qty", "Rate", "Taxable", "GST %", "GST", "Total"], rows)
 
 
+# ---- many DCs at once: their challans as PDFs, laid out like the print view ----
+
+# (key, heading, relative width, align); item and qty always print, the rest as picked under Columns on the print view
+DOC_COLUMNS = {
+    "billing": [("sr", "SR NO", 14, "CENTER"), ("item", "ITEM NAME", 100, "LEFT"), ("qty", "QTY", 36, "RIGHT"),
+                ("remark", "REMARK", 40, "LEFT")],
+    "company": [("sr", "#", 8, "CENTER"), ("item", "ITEM", 62, "LEFT"), ("hsn", "HSN", 18, "LEFT"),
+                ("qty", "QTY", 24, "RIGHT"), ("rate", "RATE", 18, "RIGHT"), ("taxable", "TAXABLE", 20, "RIGHT"),
+                ("gst", "GST", 24, "RIGHT"), ("amount", "AMOUNT", 22, "RIGHT")],
+}
+BILLING_NOTE = ("NOTE: WE ACKNOWLEDGE RECEIPT OF THE MATERIALS IN THE EXACT QUANTITY AND GOOD QUALITY AS PER THE ORDER. "
+                "KINDLY HAND OVER THE DELIVERY CHALLAN TO OUR REPRESENTATIVE AFTER VERIFYING AND ACCOUNTING FOR ALL THE "
+                "MATERIALS RECEIVED.")
+
+
+def latin(s) -> str:
+    return str(s or "").encode("latin-1", "replace").decode("latin-1")  # the PDF's built-in font: Rs, not the rupee sign
+
+
+def num(x) -> str:
+    """2800.000 -> 2,800: up to 3 decimals as on the print view (company challans stay under a lakh, so this
+    grouping is the Indian one too)."""
+    return f"{Decimal(x).normalize():,f}"
+
+
+def challan_pdf(c: Challan, jail: Project | None, d: dict, shown: list[str] | None) -> bytes:
+    billing = d["kind"] == "billing"
+    cols = [col for col in DOC_COLUMNS[d["kind"]] if shown is None or col[0] in shown or col[0] in ("item", "qty")]
+    pdf = FPDF()
+    pdf.set_auto_page_break(True, 15)
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 9, latin(d["vendor"].upper()), align="C" if billing else "L", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "B", 10)
+    if billing and d["vendor_address"]:
+        pdf.multi_cell(0, 5, latin(d["vendor_address"]), align="C", new_x="LMARGIN", new_y="NEXT")
+    if not billing:
+        pdf.cell(0, 6, "DELIVERY CHALLAN", new_x="LMARGIN", new_y="NEXT")
+    y = pdf.get_y() + 2
+    pdf.set_line_width(0.6)
+    pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
+    pdf.set_line_width(0.2)
+    pdf.set_y(y + 3)
+
+    pdf.set_font("Helvetica", "", 11)
+    left, right = (f"DATE : {c.date:%d/%m/%Y}", f"DELIVERY CHALLAN NUMBER :- {c.number}") if billing else \
+        (f"Challan no: {d['number']}", f"Date: {c.date:%d/%m/%Y}")
+    pdf.cell(pdf.epw / 2, 7, left)
+    pdf.cell(0, 7, right, align="R", new_x="LMARGIN", new_y="NEXT")
+    to = ("Delivered to: " if billing else "For: ") + (jail.name if jail else "") + \
+        (f" - Order no {c.order_no}" if c.order_no else "") + \
+        (f" dated {c.order_date:%d/%m/%Y}" if billing and c.order_date else "")
+    pdf.multi_cell(0, 6, latin(to), new_x="LMARGIN", new_y="NEXT")
+    if c.delivery_to:
+        pdf.multi_cell(0, 6, latin(f"Delivery to: {c.delivery_to}"), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+
+    def cell(key: str, n: int, x: dict) -> str:
+        return {"sr": str(n), "item": x["item"], "hsn": x["hsn"], "qty": f"{num(x['qty'])} {x['unit']}",
+                "rate": num(x["rate"]), "taxable": num(x["taxable"]), "gst": f"{num(x['gst'])} ({num(x['gst_rate'])}%)",
+                "amount": num(x["total"]), "remark": x["remark"]}[key]
+
+    pdf.set_font("Helvetica", "", 10 if billing else 9)
+    with pdf.table(col_widths=[w for _, _, w, _ in cols], text_align=[a for *_, a in cols]) as table:
+        table.row([h for _, h, _, _ in cols])
+        for n, x in enumerate(d["lines"], 1):
+            table.row([latin(cell(k, n, x)) for k, *_ in cols])
+        totals = {"taxable": num(d["taxable"]), "gst": num(d["gst"]), "amount": f"Rs {d['total']:,.2f}"}
+        if not billing and totals.keys() & {k for k, *_ in cols}:
+            table.row([{"item": "TOTAL", **totals}.get(k, "") for k, *_ in cols])
+    if billing:
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 8)
+        pdf.multi_cell(0, 4, BILLING_NOTE, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(14)
+    pdf.set_font("Helvetica", "B", 9)
+    foot = ([("SIGN & NAME OF DELIVERER.", "VEHICLE NO :"), ("SIGN & NAME OF RECEIVER.", "DRIVER NAME :"),
+             ("", "TIME IN :"), ("", "TIME OUT :")] if billing else
+            [("Receiver's signature", f"For {d['vendor']}"), ("", "Authorised signatory")])
+    for left, right in foot:
+        pdf.cell(pdf.epw / 2, 10, latin(left))
+        pdf.cell(0, 10, latin(right), align="L" if billing else "R", new_x="LMARGIN", new_y="NEXT")
+    return bytes(pdf.output())
+
+
+def challan_pdfs(db: Session, data: PdfsIn) -> list[tuple[str, bytes]]:
+    """(file name, PDF) for each printed challan of the DCs, named as its Excel export."""
+    out = []
+    for id in dict.fromkeys(data.ids):
+        c = load_challan(db, id)
+        jail = db.get(Project, c.project_id)
+        out += [(f"{d['file_name']}.pdf", challan_pdf(c, jail, d, data.columns.get(d["kind"])))
+                for d in documents(db, c, data.basis)]
+    return out
+
+
+@router.post("/challans/pdfs")
+def challans_zip(data: PdfsIn, db: Session = Depends(ws_db)):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, pdf in challan_pdfs(db, data):
+            z.writestr(name, pdf)
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="Challans.zip"'})
+
+
+@router.post("/challans/pdf-files")
+def challans_pdf_files(data: PdfsIn, db: Session = Depends(ws_db)):
+    """The same PDFs one by one, for the phone's Share (a browser cannot open the zip)."""
+    return [{"name": name, "pdf": base64.b64encode(pdf).decode()} for name, pdf in challan_pdfs(db, data)]
+
+
+@router.post("/challans/email")
+def email_challans(data: EmailIn, db: Session = Depends(ws_db)):
+    """One email from the business Gmail, each challan its own PDF attachment."""
+    from .orders import quit_quietly, smtp  # orders imports this module
+
+    files = challan_pdfs(db, data)
+    sender, server = smtp(db)
+    msg = EmailMessage()
+    msg["Subject"] = f"Delivery challans: {', '.join(name[:-4] for name, _ in files)}"[:250]
+    msg["From"], msg["To"] = sender, data.to
+    msg.set_content("Please find the delivery challans attached:\n\n" + "\n".join(name for name, _ in files) + "\n")
+    for name, pdf in files:
+        msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=name)
+    try:
+        server.send_message(msg)
+    except smtplib.SMTPException as e:
+        raise HTTPException(502, f"Gmail did not send it: {e}") from None
+    finally:
+        quit_quietly(server)
+    return {"to": data.to, "files": [name for name, _ in files]}
+
+
 @router.get("/challans-export")
 def export_challans(month: str | None = Month, project_id: str | None = None, category: str | None = None,
                     db: Session = Depends(ws_db)):
     q = filtered(select(Challan).options(selectinload(Challan.lines)), month, project_id, category)
     jails, items = names(db, Project, "code"), names(db, Item)
-    rows = [[c.number, c.date, jails.get(c.project_id), l.category, c.order_no, items.get(l.item_id), l.delivered,
+    rows = [[c.number, c.date, jails.get(c.project_id), c.delivery_to, l.category, c.order_no, items.get(l.item_id), l.delivered,
              l.accepted, l.final, l.rate, l.gst_rate, money(l.delivered * l.rate), money(final_qty(l) * l.rate),
              cc_of(l), money(cc_of(l) * l.rate), l.purchase_rate, l.supplier, l.remark]
             for c in db.scalars(q.order_by(Challan.date, Challan.number)) for l in c.lines
             if not category or l.category == category]
     return xlsx_response(f"Challans {month or 'all'}.xlsx",
-                         ["DC no", "Date", "Jail", "Type", "Order no", "Item", "Delivered", "Accepted", "Final", "Rate",
+                         ["DC no", "Date", "Jail", "Delivery to", "Type", "Order no", "Item", "Delivered", "Accepted", "Final", "Rate",
                           "GST %", "Delivered value", "Final value", "CC qty", "CC value", "Purchase rate", "Supplier",
                           "Remark"], rows)
 
@@ -294,16 +454,17 @@ def save_challan(db: Session, c: Challan, data: ChallanIn) -> dict:
     for k, v in header.items():
         setattr(c, k, v)
     old = {l.id: l for l in c.lines}
+    items = ws_items(db)
     lines = []
     for pos, ln in enumerate(data.lines, 1):
-        item = load(db, Item, ln.item_id, "item")
+        item = ws_item(db, items, ln.item_id, pos)
         rate = ln.rate
         if rate is None:
             r = rate_on(db, item.id, data.date)
             if not r:
                 raise HTTPException(400, f"{item.name} has no rate on {data.date:%d/%m/%Y}; enter one")
             rate = r.rate
-        cat = ln.category or data.category or (item.category if item.category in cats else cats[0])
+        cat = ln.category or data.category or item.category
         if cat not in cats:
             raise HTTPException(400, f"{item.name}: items here are {' or '.join(cats)}")
         line = old.get(ln.id) or ChallanLine()

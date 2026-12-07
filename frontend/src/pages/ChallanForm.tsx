@@ -3,8 +3,8 @@ import { Plus, Trash2 } from 'lucide-react'
 import { api } from '../api'
 import { save as send } from '../outbox'
 import type { Company } from '../nav'
-import type { ChallanDetail, ChallanLine, Item, Party, Project } from '../types'
-import { Modal, dmy, qty, rupees, today, useApi } from '../ui'
+import type { ChallanDetail, ChallanLine, Party, Project } from '../types'
+import { Modal, dmy, qty, rupees, today, useApi, useWsItems } from '../ui'
 import { WS_CATEGORIES } from './Challans'
 
 type Row = Partial<Record<keyof ChallanLine, string | number | null>> & { item: string }
@@ -19,10 +19,11 @@ export default function ChallanForm({ ws, id, companyId, onClose, onSaved }: {
   onClose: () => void
   onSaved: (c: ChallanDetail, print: boolean) => void
 }) {
-  const items = useApi<Item[]>('/items')
+  const items = useWsItems()
   const projects = useApi<Project[]>('/projects')
   const parties = useApi<Party[]>('/parties')
   const companies = useApi<Company[]>('/companies')
+  const places = useApi<string[]>(`/ws/${ws}/challan-delivery-to`)
   const cats = WS_CATEGORIES[ws]
   const [head, setHead] = useState<Record<string, string>>({ date: today() })
   const [rows, setRows] = useState<Row[]>([blankRow()])
@@ -35,7 +36,7 @@ export default function ChallanForm({ ws, id, companyId, onClose, onSaved }: {
     api<ChallanDetail>(`/ws/${ws}/challans/${id}`).then((c) => {
       setLoaded(c)
       setHead(Object.fromEntries(['number', 'date', 'order_no', 'order_date', 'project_id', 'company_id',
-        'billing_id', 'remark'].map((k) => [k, String(c[k as keyof ChallanDetail] ?? '')])))
+        'billing_id', 'delivery_to', 'remark'].map((k) => [k, String(c[k as keyof ChallanDetail] ?? '')])))
       setRows(c.lines.map((l) => ({ ...l, item: l.item_name })))
     }).catch((e) => setError(e.message))
   }, [ws, id])
@@ -54,7 +55,8 @@ export default function ChallanForm({ ws, id, companyId, onClose, onSaved }: {
   const rateOf = (r: Row) => n(r.rate) ?? itemOf(r)?.rate ?? 0
   const gstOf = (r: Row) => n(r.gst_rate) ?? itemOf(r)?.gst_rate ?? 0
   const finalOf = (r: Row) => n(r.final) ?? n(r.accepted) ?? n(r.delivered) ?? 0
-  const ccOf = (r: Row) => n(r.cc_qty) ?? (n(r.delivered) ?? 0) - (n(r.accepted) ?? n(r.delivered) ?? 0)
+  const workedCC = (r: Row) => (n(r.delivered) ?? 0) - (n(r.accepted) ?? n(r.delivered) ?? 0)
+  const ccOf = (r: Row) => n(r.cc_qty) ?? workedCC(r)
   const amount = (r: Row) => finalOf(r) * rateOf(r) * (1 + gstOf(r) / 100)
   const totals = {
     delivered: rows.reduce((a, r) => a + (n(r.delivered) ?? 0) * rateOf(r), 0),
@@ -115,6 +117,10 @@ export default function ChallanForm({ ws, id, companyId, onClose, onSaved }: {
               {companies.data?.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
             </select>
           </label>
+          <label><span>Delivery To</span>
+            <input list="dc-places" value={head.delivery_to ?? ''} onChange={(e) => setH('delivery_to', e.target.value)} />
+            <datalist id="dc-places">{places.data?.map((p) => <option key={p} value={p} />)}</datalist>
+          </label>
           <label><span>Full challan in the name of</span>
             <select value={head.billing_id || billing.find((p) => p.name === 'NCCF')?.id || ''} onChange={(e) => setH('billing_id', e.target.value)}>
               {billing.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -161,7 +167,9 @@ export default function ChallanForm({ ws, id, companyId, onClose, onSaved }: {
                     <td>{cell(i, 'rate', { placeholder: item?.rate != null ? String(item.rate) : '' })}</td>
                     <td className="narrow">{cell(i, 'gst_rate', { placeholder: item ? String(item.gst_rate) : '' })}</td>
                     <td className="right nowrap">{rupees(Math.round(amount(r) * 100) / 100)}</td>
-                    <td className={`right${cc ? ' neg' : ''}`} title="Delivered − accepted">{cc ? qty(cc) : ''}</td>
+                    <td className={`narrow${cc ? ' neg' : ''}`} title="Blank: delivered − accepted">
+                      {cell(i, 'cc_qty', { placeholder: workedCC(r) ? qty(workedCC(r)) : '' })}
+                    </td>
                     <td>{cell(i, 'purchase_rate')}</td>
                     {showSupplier && <><td>{cell(i, 'supplier', { type: 'text' })}</td><td>{cell(i, 'supplier_invoice', { type: 'text' })}</td></>}
                     {showDemand && <><td>{cell(i, 'demanded_item', { type: 'text' })}</td><td>{cell(i, 'demanded_qty')}</td></>}

@@ -53,11 +53,11 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 /** A file the server makes, fetched with the login token. */
-export const blob = async (path: string) => (await call(path, {})).blob()
+export const blob = async (path: string, init: RequestInit = {}) => (await call(path, init)).blob()
 
 /** Saves a file the server makes (Excel exports); a plain link can't send the login token. */
-export async function download(path: string, filename: string) {
-  const url = URL.createObjectURL(await blob(path))
+export async function download(path: string, filename: string, init: RequestInit = {}) {
+  const url = URL.createObjectURL(await blob(path, init))
   const a = Object.assign(document.createElement('a'), { href: url, download: filename })
   a.click()
   URL.revokeObjectURL(url)

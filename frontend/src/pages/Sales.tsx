@@ -3,8 +3,8 @@ import { useOutletContext } from 'react-router-dom'
 import { FileSpreadsheet, Plus, Printer, Trash2 } from 'lucide-react'
 import { api, download } from '../api'
 import type { Company, Ctx } from '../nav'
-import type { Fund, Item, Party, PaymentIn as Payment, PickDC, Project, SaleInvoice, SaleInvoiceDetail } from '../types'
-import { Modal, dmy, monthName, rupees, today, useApi } from '../ui'
+import type { Fund, Party, PaymentIn as Payment, PickDC, Project, SaleInvoice, SaleInvoiceDetail } from '../types'
+import { Modal, dmy, monthName, rupees, today, useApi, useWsItems } from '../ui'
 import { DocPrint, ItemLines, blankLine, toRows, useLines, type LineRow } from './Docs'
 import { useMonth } from './Money'
 
@@ -145,7 +145,7 @@ function SaleForm({ ws, kind, id, onClose, onSaved }: {
   ws: string; kind: Kind; id: string; onClose: () => void; onSaved: () => void
 }) {
   const { company } = useOutletContext<Ctx>()
-  const items = useApi<Item[]>('/items')
+  const items = useWsItems()
   const parties = useApi<Party[]>('/parties')
   const companies = useApi<Company[]>('/companies')
   const jails = useApi<Project[]>('/projects')

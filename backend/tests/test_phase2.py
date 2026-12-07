@@ -123,7 +123,8 @@ def test_challan_checks(api):
 def test_workspaces_are_separate(api):
     jails, item = setup_masters(api)
     ok(add_dc(api, jails, item))
-    gat1 = ok(add_dc(api, jails, item, ws="gat1", category="ration"))
+    rice = ok(api.post("/api/items", json={"name": "Rice", "category": "ration", "rate": 40, "rate_from": "2026-04-01"}))
+    gat1 = ok(add_dc(api, jails, rice, ws="gat1", category="ration"))
     assert gat1["number"] == 1
     assert len(ok(api.get("/api/ws/canteen/challans"))) == 1
     assert len(ok(api.get("/api/ws/gat1/challans"))) == 1

@@ -56,6 +56,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .side-link:hover { background: var(--side-hover); color: #fff; }
 .side-link.active { background: var(--side-hover); color: #fff; box-shadow: inset 3px 0 var(--ws); }
 .side-link.within { color: #fff; }
+.side-count { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--red); color: #fff; font-size: 11px; text-align: center; }
 .side-group .chev { transition: transform .15s; }
 .side-group.open .chev { transform: rotate(180deg); }
 .side-sub { display: block; padding: 8px 18px 8px 47px; color: var(--side-text); font-size: 13px; }
@@ -260,6 +261,14 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .print-view { position: fixed; inset: 0; z-index: 50; overflow: auto; background: #e9ecf2; padding: 0 20px 40px; }
 .print-bar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 14px; margin: 0 -20px 20px;
   padding: 10px 20px; background: #fff; border-bottom: 1px solid var(--line); }
+.col-picker { position: relative; }
+.col-picker summary { list-style: none; cursor: pointer; }
+.col-picker summary::-webkit-details-marker { display: none; }
+.col-menu { position: absolute; top: 42px; left: 0; display: flex; flex-wrap: wrap; gap: 18px; padding: 12px 14px; background: #fff;
+  border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.12); }
+.col-menu fieldset { border: 0; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 170px; }
+.col-menu legend { font-weight: 600; margin-bottom: 6px; }
+.col-menu label { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .doc { max-width: 210mm; margin: 0 auto 28px; }
 .doc-actions { display: flex; align-items: center; gap: 8px; justify-content: flex-end; margin-bottom: 6px; }
 .doc-actions .muted { margin-right: auto; }
@@ -305,6 +314,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 
 /* ---- Phase 5: demand orders, AI reading, Email & AI settings ---- */
 tr.unsure td { background: #fff4e5; }
+.dc-form fieldset { border: 0; padding: 0; margin: 0; min-width: 0; } /* a saved order shows read-only until Edit */
 .tag.orange { background: #fff1db; color: #b35c00; }
 .tag.green { background: #e3f6ea; color: var(--green); }
 .tag.blue { background: #e6f0fc; color: var(--blue); }
@@ -335,6 +345,21 @@ tr.unsure td { background: #fff4e5; }
 .chart .peak { font-size: 12px; font-weight: 600; fill: var(--text); }
 .chart .bar { fill: var(--blue); }
 .chart .bar.on { fill: #4d97ea; }
+.chart .bar.alt { fill: #f47230; }
+.chart .bar.alt.on { fill: #f68d58; }
+.chart .tick.sel { fill: var(--text); font-weight: 600; }
+.legend { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--blue); }
+.legend .key.alt { margin-left: 10px; }
+.key.alt { background: #f47230; }
+.key.line { width: 12px; height: 2px; border-radius: 1px; }
+.chart-tip .tip-row { display: flex; align-items: center; gap: 6px; }
+.table.split-table tbody tr:focus { outline: none; }
+.table.split-table tbody tr:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.split-cell { width: 40%; position: relative; }
+.split-bar { display: block; height: 12px; min-width: 1px; border-radius: 0 4px 4px 0; background: var(--blue); }
+.split-bar.on { background: #4d97ea; }
+.split-cell .chart-tip { bottom: calc(100% - 4px); z-index: 1; }
 .chart rect:focus { outline: none; }
 .chart rect:focus-visible { outline: 2px solid var(--blue); }
 .chart-tip { position: absolute; transform: translateX(-50%); pointer-events: none; background: #fff; border: 1px solid var(--line);
